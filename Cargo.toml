@@ -1,0 +1,26 @@
+[package]
+name = "wecom-code-assistant"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+futures-util = "0.3"
+ignore = "0.4"
+native-windows-gui = { version = "1.0.13", default-features = false, features = ["animation-timer", "combobox", "cursor", "file-dialog", "menu", "tray-notification"] }
+reqwest = { version = "0.12", default-features = false, features = ["default-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
+toml = "0.8"
+uuid = { version = "1", features = ["v4"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading"] }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
