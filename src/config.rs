@@ -13,7 +13,7 @@ use windows_sys::Win32::{
     },
 };
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub bot_id: String,
@@ -22,12 +22,34 @@ pub struct Settings {
     pub codex_exe: PathBuf,
     pub codex_home: PathBuf,
     pub model_provider: String,
-    pub projects: Vec<Project>,
+    pub codex_model: String,
+    pub reasoning_effort: String,
+    pub instructions: String,
+    pub autostart: bool,
+    #[serde(alias = "projects")]
+    pub sources: Vec<Source>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            bot_id: String::new(),
+            bot_secret: None,
+            codex_exe: PathBuf::new(),
+            codex_home: PathBuf::new(),
+            model_provider: String::new(),
+            codex_model: String::new(),
+            reasoning_effort: String::new(),
+            instructions: String::new(),
+            autostart: true,
+            sources: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Project {
+pub struct Source {
     pub name: String,
     pub folder: PathBuf,
     pub issues: IssueSettings,
@@ -39,7 +61,6 @@ pub struct IssueSettings {
     pub provider: Provider,
     pub origin: String,
     pub repository: String,
-    pub allow_create: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<Secret>,
 }
@@ -140,23 +161,44 @@ impl Settings {
             !self.bot_id.is_empty() && self.bot_secret.is_some(),
             "请填写企微 Bot ID 和 Secret，点击保存后再启动"
         );
-        ensure!(!self.projects.is_empty(), "请至少添加一个本地项目");
         ensure!(
             self.home()?.is_dir(),
             "找不到 Codex 配置目录，请先打开 Codex 并登录"
         );
-        for project in &self.projects {
-            ensure!(
-                project.folder.is_dir() && project.folder.is_absolute(),
-                "项目「{}」的目录无效",
-                project.name
-            );
-            project
-                .issues
+        ensure!(
+            self.instructions.chars().count() <= 12_000,
+            "助手指令超过 12000 字"
+        );
+        for source in &self.sources {
+            source
                 .validate()
-                .with_context(|| format!("项目「{}」的 Issue 设置无效", project.name))?;
+                .with_context(|| format!("资料「{}」的设置无效", source.name))?;
         }
         Ok(())
+    }
+}
+
+impl Source {
+    pub fn has_folder(&self) -> bool {
+        !self.folder.as_os_str().is_empty()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.name.trim().is_empty()
+                && !self.name.contains(['\r', '\n'])
+                && self.name.chars().count() <= 80,
+            "请填写不超过 80 字的资料名称"
+        );
+        if self.has_folder() {
+            ensure!(self.folder.is_absolute(), "请选择本地目录的完整路径");
+        } else {
+            ensure!(
+                self.issues.provider != Provider::Disabled,
+                "请添加一个本地目录或启用 Issue"
+            );
+        }
+        self.issues.validate()
     }
 }
 
@@ -185,7 +227,6 @@ impl IssueSettings {
             }
             Provider::Disabled => unreachable!(),
         }
-        ensure!(self.token.is_some(), "请填写该项目的访问令牌");
         Ok(())
     }
 
@@ -249,6 +290,19 @@ mod tests {
                 .decrypt()?,
             "fixture-bot-value"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_projects_load_as_read_only_sources() -> Result<()> {
+        let config: Settings = serde_json::from_value(serde_json::json!({ "projects": [{
+            "name": "Old repository", "folder": "D:/example", "issues": { "provider": "github", "allow_create": true }
+        }] }))?;
+        assert_eq!(config.sources.len(), 1);
+        assert_eq!(config.sources[0].issues.provider, Provider::GitHub);
+        let new = serde_json::to_value(&config)?;
+        assert!(new.get("projects").is_none());
+        assert!(new.pointer("/sources/0/issues/allow_create").is_none());
         Ok(())
     }
 }

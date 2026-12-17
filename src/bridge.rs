@@ -1,14 +1,15 @@
 use crate::{
     codex::Codex,
-    config::{self, Project, Provider, Settings},
+    config::{self, Provider, Settings},
     issues::Issues,
 };
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -62,7 +63,6 @@ struct Identity {
 struct Session {
     bot_id: String,
     owner: String,
-    project: String,
     threads: BTreeMap<String, String>,
 }
 
@@ -428,63 +428,43 @@ impl Worker<'_> {
     }
 
     async fn handle(&mut self, job: &Job, session: &mut Session, path: &Path) -> Result<String> {
-        let projects = &self.settings.projects;
-        let selected = projects
-            .iter()
-            .find(|project| project.name == session.project)
-            .unwrap_or(&projects[0]);
         if matches!(job.text.as_str(), "/帮助" | "帮助" | "/help") {
-            return Ok(format!(
-                "当前项目：{}\n直接输入问题可查代码。\n/项目 查看列表，/项目 名称 切换\n/新会话 清空当前上下文，/停止 停止当前问答{}",
-                selected.name,
-                match (selected.issues.provider, selected.issues.allow_create) {
-                    (Provider::Disabled, _) => "",
-                    (_, true) => "\n可以直接问 Issue，或发 /建单 标题 并在换行后附正文。",
-                    (_, false) => "\n可以直接问当前项目的 Issue。",
-                }
-            ));
+            return Ok("直接发消息就能问答。查询本机文件或 Issue 时，可以在问题里写明资料名称。\n/资料 查看已配置的资料\n/新会话 开始新对话\n/停止 停止当前问答".to_owned());
         }
-        if job.text == "/项目" {
-            let names = projects
+        if matches!(job.text.as_str(), "/资料" | "/项目") || job.text.starts_with("/项目 ") {
+            let sources = &self.settings.sources;
+            if sources.is_empty() {
+                return Ok("还没有配置资料。可以直接聊天，也可以在电脑端添加资料。".to_owned());
+            }
+            let names = sources
                 .iter()
-                .map(|project| project.name.as_str())
+                .map(|source| {
+                    let access = match (
+                        source.has_folder(),
+                        source.issues.provider == Provider::Disabled,
+                    ) {
+                        (true, true) => "目录",
+                        (true, false) => "目录和 Issue",
+                        (false, _) => "Issue",
+                    };
+                    format!("{} · {access}", source.name)
+                })
                 .collect::<Vec<_>>()
-                .join("、");
-            return Ok(format!("当前项目：{}\n可切换：{names}", selected.name));
+                .join("\n");
+            return Ok(format!("可以在一个问题中引用多项资料。\n{names}"));
         }
-        if let Some(name) = job.text.strip_prefix("/项目 ") {
-            let project = projects
-                .iter()
-                .find(|project| project.name == name.trim())
-                .context("找不到这个项目，请发 /项目 查看列表")?;
-            session.project.clone_from(&project.name);
-            config::write_json(path, session)?;
-            return Ok(format!("已切换到 {}。", project.name));
-        }
-        let key = session_key(selected);
+        let key = session_key(self.settings);
         if job.text == "/新会话" {
             session.threads.remove(&key);
             config::write_json(path, session)?;
             return Ok("已开启新会话。".to_owned());
         }
-        if let Some(command) = job.text.strip_prefix("/建单 ") {
-            ensure!(
-                selected.issues.provider != Provider::Disabled,
-                "当前项目未启用 Issue"
-            );
-            let (title, description) = command.split_once('\n').unwrap_or((command, ""));
-            return Ok(format!(
-                "已创建 Issue\n{}",
-                self.issues
-                    .create(&selected.issues, title.trim(), description.trim())
-                    .await?
-            ));
+        if job.text == "/建单" || job.text.starts_with("/建单 ") {
+            return Ok("企微助手只读，可以帮你整理 Issue 草稿。".to_owned());
         }
         let mut stop = self.cancel.subscribe();
         self.active.store(true, Ordering::Relaxed);
-        let result = self
-            .answer(job, selected, session, path, &key, &mut stop)
-            .await;
+        let result = self.answer(job, session, path, &key, &mut stop).await;
         self.active.store(false, Ordering::Relaxed);
         result
     }
@@ -492,7 +472,6 @@ impl Worker<'_> {
     async fn answer(
         &mut self,
         job: &Job,
-        project: &Project,
         session: &mut Session,
         path: &Path,
         key: &str,
@@ -502,23 +481,25 @@ impl Worker<'_> {
             .codex
             .thread(
                 self.directory,
-                project,
+                self.settings,
                 session.threads.get(key).map(String::as_str),
             )
             .await?;
         session.threads.insert(key.to_owned(), thread.clone());
         config::write_json(path, session)?;
-        let future = self
-            .codex
-            .answer(&thread, &job.text, project, &self.issues, stop);
-        tokio::pin!(future);
-        let mut progress = interval(Duration::from_secs(15));
-        progress.tick().await;
-        let result = loop {
-            tokio::select! {
-                result = &mut future => break result,
-                _ = progress.tick() => {
-                    let _ = self.outgoing.try_send(Reply { connection: job.connection, frame: job.reply(false, "Codex 仍在处理…") });
+        let result = {
+            let future = self
+                .codex
+                .answer(&thread, &job.text, self.settings, &self.issues, stop);
+            tokio::pin!(future);
+            let mut progress = interval(Duration::from_secs(15));
+            progress.tick().await;
+            loop {
+                tokio::select! {
+                    result = &mut future => break result,
+                    _ = progress.tick() => {
+                        let _ = self.outgoing.try_send(Reply { connection: job.connection, frame: job.reply(false, "模型仍在处理…") });
+                    }
                 }
             }
         };
@@ -530,15 +511,33 @@ impl Worker<'_> {
     }
 }
 
-fn session_key(project: &Project) -> String {
+fn session_key(settings: &Settings) -> String {
+    let mut hash = DefaultHasher::new();
+    let sources = settings
+        .sources
+        .iter()
+        .map(|source| {
+            json!([
+                source.name,
+                source.folder,
+                source.issues.provider,
+                source.issues.origin,
+                source.issues.repository
+            ])
+        })
+        .collect::<Vec<_>>();
     json!([
-        project.name,
-        project.folder,
-        project.issues.provider,
-        project.issues.origin,
-        project.issues.repository
+        settings.instructions,
+        settings.codex_home,
+        settings.codex_exe,
+        settings.model_provider,
+        settings.codex_model,
+        settings.reasoning_effort,
+        sources
     ])
     .to_string()
+    .hash(&mut hash);
+    format!("assistant:{:016x}", hash.finish())
 }
 
 fn req_id(value: &Value) -> Option<&str> {

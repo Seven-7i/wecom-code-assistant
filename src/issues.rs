@@ -1,6 +1,6 @@
 use crate::config::{IssueSettings, Provider};
 use anyhow::{Context, Result, anyhow, ensure};
-use reqwest::{Client, Method, RequestBuilder, Url};
+use reqwest::{Client, RequestBuilder, Response, Url};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -19,36 +19,31 @@ impl Issues {
         })
     }
 
-    fn request(
-        &self,
-        settings: &IssueSettings,
-        method: Method,
-        number: Option<u64>,
-    ) -> Result<RequestBuilder> {
+    fn request(&self, settings: &IssueSettings, number: Option<u64>) -> Result<RequestBuilder> {
         settings.validate()?;
         ensure!(
             settings.provider != Provider::Disabled,
             "当前项目未启用 Issue"
         );
         let url = issue_url(settings, number)?;
-        let token = settings
-            .token
-            .as_ref()
-            .context("未配置访问令牌")?
-            .decrypt()?;
-        let request = self.client.request(method, url);
-        Ok(match settings.provider {
-            Provider::GitHub => request
-                .bearer_auth(token)
-                .header("Accept", "application/vnd.github+json"),
-            Provider::GitLab => request.header("PRIVATE-TOKEN", token),
-            Provider::Disabled => unreachable!(),
-        })
+        let mut request = self.client.get(url);
+        if settings.provider == Provider::GitHub {
+            request = request.header("Accept", "application/vnd.github+json");
+        }
+        if let Some(token) = &settings.token {
+            let token = token.decrypt()?;
+            request = if settings.provider == Provider::GitHub {
+                request.bearer_auth(token)
+            } else {
+                request.header("PRIVATE-TOKEN", token)
+            };
+        }
+        Ok(request)
     }
 
     pub async fn query(&self, settings: &IssueSettings, args: Value) -> Result<Value> {
         let number = args.get("number").and_then(Value::as_u64);
-        let mut request = self.request(settings, Method::GET, number)?;
+        let mut request = self.request(settings, number)?;
         let search = args
             .get("search")
             .and_then(Value::as_str)
@@ -67,7 +62,19 @@ impl Issues {
                 request = request.query(&[("state", "all")]);
             }
         }
-        let response = read_response(request).await?;
+        let request = request.build()?;
+        let url = request.url().clone();
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(|_| anyhow!("无法连接 Issue 服务，请检查网络和仓库设置"))?;
+        let response =
+            if settings.token.is_none() && matches!(response.status().as_u16(), 401 | 403 | 404) {
+                authenticated_read(settings, &url).await?
+            } else {
+                read_response(response).await?
+            };
         if let Some(array) = response.as_array() {
             let mut entries = Vec::new();
             let search = search.to_lowercase();
@@ -92,44 +99,6 @@ impl Issues {
             );
             Ok(summary(&response, true))
         }
-    }
-
-    pub async fn create(
-        &self,
-        settings: &IssueSettings,
-        title: &str,
-        description: &str,
-    ) -> Result<String> {
-        ensure!(
-            settings.provider != Provider::Disabled,
-            "当前项目未启用 Issue"
-        );
-        ensure!(settings.allow_create, "该项目仅允许查询 Issue");
-        ensure!(
-            !title.is_empty()
-                && title.chars().count() <= 200
-                && description.chars().count() <= 12_000,
-            "Issue 标题或正文长度无效"
-        );
-        let body = match settings.provider {
-            Provider::GitHub => json!({ "title": title, "body": description }),
-            Provider::GitLab => json!({ "title": title, "description": description }),
-            Provider::Disabled => unreachable!(),
-        };
-        let request = self.request(settings, Method::POST, None)?.json(&body);
-        let issue = read_response(request)
-            .await
-            .context("建单结果未确认。请先查询仓库，再决定是否重新发送")?;
-        let link = field(
-            &issue,
-            if settings.provider == Provider::GitHub {
-                "html_url"
-            } else {
-                "web_url"
-            },
-        );
-        ensure!(!link.is_empty(), "建单结果未确认，请先查询仓库");
-        Ok(link.to_owned())
     }
 }
 
@@ -160,11 +129,53 @@ fn issue_url(settings: &IssueSettings, number: Option<u64>) -> Result<Url> {
     Ok(url)
 }
 
-async fn read_response(request: RequestBuilder) -> Result<Value> {
-    let mut response = request
-        .send()
-        .await
-        .map_err(|_| anyhow!("无法连接 Issue 服务，请检查网络和仓库设置"))?;
+async fn authenticated_read(settings: &IssueSettings, url: &Url) -> Result<Value> {
+    let (exe, hostname, path) = match settings.provider {
+        Provider::GitHub => (
+            "gh.exe",
+            "github.com".to_owned(),
+            url.path().trim_start_matches('/').to_owned(),
+        ),
+        Provider::GitLab => {
+            let api = settings.gitlab_api()?;
+            let path = url
+                .path()
+                .strip_prefix(api.path())
+                .context("GitLab Issue 接口路径无效")?
+                .trim_start_matches('/');
+            let hostname = api.host_str().context("GitLab 缺少主机名")?;
+            (
+                "glab.exe",
+                api.port()
+                    .map_or_else(|| hostname.to_owned(), |port| format!("{hostname}:{port}")),
+                path.to_owned(),
+            )
+        }
+        Provider::Disabled => return Err(anyhow!("当前资料没有启用 Issue 查询")),
+    };
+    let route = url
+        .query()
+        .map_or(path.clone(), |query| format!("{path}?{query}"));
+    let mut command = tokio::process::Command::new(exe);
+    command
+        .args(["api", "--hostname", &hostname, "--method", "GET", &route])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .creation_flags(0x0800_0000);
+    let result = tokio::time::timeout(Duration::from_secs(20), command.output())
+        .await?
+        .with_context(|| format!("请在本机登录 {exe} 后再查询私有仓库"))?;
+    ensure!(
+        result.status.success(),
+        "Issue 查询失败，请核对仓库名称和本机 {exe} 的登录权限"
+    );
+    ensure!(result.stdout.len() <= 2_000_000, "Issue 服务响应过大");
+    serde_json::from_slice(&result.stdout).context("Issue 服务返回格式无效")
+}
+
+async fn read_response(mut response: Response) -> Result<Value> {
     ensure!(
         response.status().is_success(),
         "Issue 服务返回 HTTP {}，请核对仓库地址和令牌权限",

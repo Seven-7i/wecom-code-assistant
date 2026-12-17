@@ -1,20 +1,36 @@
 use crate::{
     bridge::{self, Control, Event},
-    config::{self, IssueSettings, Project, Provider, Secret, Settings},
+    codex::{Codex, Model},
+    config::{self, Secret, Settings},
+    instructions, startup, updates,
 };
-use anyhow::{Context, Result, bail, ensure};
-use native_windows_gui as nwg;
+use anyhow::{Context, Result, anyhow, ensure};
+use eframe::egui::{self, IconData, ViewportCommand};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
-    cell::{Cell, RefCell},
-    path::{Path, PathBuf},
-    rc::Rc,
-    sync::mpsc,
-    time::Duration,
+    path::PathBuf,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+use tray_icon::{
+    MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    menu::{Menu, MenuEvent, MenuItem},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND},
     System::Threading::CreateMutexW,
+    UI::WindowsAndMessaging::{
+        IsIconic, IsWindowVisible, KillTimer, PostMessageW, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, SetTimer, ShowWindow, WM_PAINT,
+    },
 };
+
+mod appearance;
+mod layout;
+
+const TITLE: &str = "企微助手";
+const ICON: &[u8] = include_bytes!("../assets/assistant.ico");
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 struct Instance(HANDLE);
 
@@ -30,9 +46,10 @@ impl Instance {
             return Err(std::io::Error::last_os_error()).context("无法启动托盘程序");
         }
         let instance = Self(handle);
-        if status == ERROR_ALREADY_EXISTS {
-            bail!("企微代码助手已启动，请从系统托盘打开。");
-        }
+        ensure!(
+            status != ERROR_ALREADY_EXISTS,
+            "企微助手已经启动，可以从托盘打开。"
+        );
         Ok(instance)
     }
 }
@@ -45,648 +62,651 @@ impl Drop for Instance {
     }
 }
 
-pub fn run() -> Result<()> {
-    let _instance = Instance::claim()?;
-    nwg::init()?;
-    let directory = config::data_dir()?;
-    let app = Rc::new(App::build(directory, true)?);
-    let weak = Rc::downgrade(&app);
-    let binding = nwg::full_bind_event_handler(&app.window.handle, move |event, data, target| {
-        if let Some(app) = weak.upgrade() {
-            app.event(event, data, target);
-        }
-    });
-    nwg::dispatch_thread_events();
-    nwg::unbind_event_handler(&binding);
-    Ok(())
+struct HiddenWindowWake {
+    window: HWND,
+    timer: usize,
 }
 
-#[derive(Default)]
+impl HiddenWindowWake {
+    fn new(window: HWND) -> Result<Self> {
+        let timer = unsafe {
+            SetTimer(
+                window,
+                0x5743,
+                POLL_INTERVAL.as_millis() as u32,
+                Some(Self::tick),
+            )
+        };
+        if timer == 0 {
+            return Err(std::io::Error::last_os_error()).context("无法启动托盘状态轮询");
+        }
+        Ok(Self { window, timer })
+    }
+
+    unsafe extern "system" fn tick(window: HWND, _: u32, _: usize, _: u32) {
+        unsafe {
+            // Hidden windows don't receive the normal redraws that drive eframe updates.
+            if IsWindowVisible(window) == 0 {
+                PostMessageW(window, WM_PAINT, 0, 0);
+            }
+        }
+    }
+}
+
+impl Drop for HiddenWindowWake {
+    fn drop(&mut self) {
+        unsafe {
+            KillTimer(self.window, self.timer);
+        }
+    }
+}
+
+pub fn run() -> Result<()> {
+    let _instance = Instance::claim()?;
+    native_windows_gui::init()?;
+    let directory = config::data_dir()?;
+    let settings = config::read_json::<Settings>(&directory.join("config.json"))?;
+    let from_logon = std::env::args_os().any(|arg| arg == "--autostart");
+    let startup_result = startup::configure(settings.autostart);
+    if from_logon && !settings.autostart {
+        return Ok(());
+    }
+    let icon = image::load_from_memory_with_format(ICON, image::ImageFormat::Ico)?.into_rgba8();
+    let window = egui::ViewportBuilder::default()
+        .with_title(TITLE)
+        .with_inner_size([940.0, 640.0])
+        .with_min_inner_size([690.0, 490.0])
+        .with_visible(!from_logon)
+        .with_active(!from_logon)
+        .with_icon(Arc::new(IconData {
+            width: icon.width(),
+            height: icon.height(),
+            rgba: icon.clone().into_raw(),
+        }));
+    eframe::run_native(
+        TITLE,
+        eframe::NativeOptions {
+            viewport: window,
+            ..Default::default()
+        },
+        Box::new(move |ctx| {
+            let native = ctx.window_handle()?.as_raw();
+            let RawWindowHandle::Win32(window) = native else {
+                return Err(anyhow!("无法取得 Windows 主窗口").into());
+            };
+            let mut app = App::new(directory, settings, &ctx.egui_ctx);
+            app.manage_startup = true;
+            if let Err(error) = startup_result {
+                app.notify(format!("开机自启设置未能应用：{error:#}"), true);
+            }
+            app.pending_start = from_logon && app.settings.validate_start().is_ok();
+            app.hidden = from_logon;
+            app._hidden_wake = Some(HiddenWindowWake::new(window.hwnd.get() as HWND)?);
+            app.tray = Some(Tray::new(&ctx.egui_ctx, window.hwnd.get(), &icon)?);
+            app.sync_tray();
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|error| anyhow!("无法打开企微助手窗口：{error}"))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Overview,
+    Instructions,
+    Connection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Stopped,
+    Waiting,
+    Starting,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Stopping,
+    Error,
+}
+
+enum TrayAction {
+    Open,
+    Start,
+    Stop,
+    Exit,
+}
+
+enum UpdateCheck {
+    Ready,
+    Checking(mpsc::Receiver<Result<updates::Check>>),
+    Finished(Result<updates::Check>),
+}
+
+struct Tray {
+    icon: TrayIcon,
+    start: MenuItem,
+    stop: MenuItem,
+    events: mpsc::Receiver<TrayAction>,
+}
+
+impl Tray {
+    fn new(ctx: &egui::Context, native: isize, icon: &image::RgbaImage) -> Result<Self> {
+        let menu = Menu::new();
+        let open = MenuItem::new("打开企微助手", true, None);
+        let start = MenuItem::new("启动服务", true, None);
+        let stop = MenuItem::new("停止服务", false, None);
+        let exit = MenuItem::new("退出", true, None);
+        menu.append_items(&[&open, &start, &stop, &exit])?;
+        let (sender, events) = mpsc::channel();
+        let click_sender = sender.clone();
+        let click_ctx = ctx.clone();
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                reveal(native);
+                let _ = click_sender.send(TrayAction::Open);
+                click_ctx.request_repaint();
+            }
+        }));
+        let menu_ctx = ctx.clone();
+        let (open_id, start_id, stop_id, exit_id) = (
+            open.id().clone(),
+            start.id().clone(),
+            stop.id().clone(),
+            exit.id().clone(),
+        );
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            let action = if event.id == open_id {
+                reveal(native);
+                TrayAction::Open
+            } else if event.id == start_id {
+                TrayAction::Start
+            } else if event.id == stop_id {
+                TrayAction::Stop
+            } else if event.id == exit_id {
+                TrayAction::Exit
+            } else {
+                return;
+            };
+            let _ = sender.send(action);
+            menu_ctx.request_repaint();
+        }));
+        let resized = image::imageops::resize(icon, 32, 32, image::imageops::FilterType::Lanczos3);
+        let icon = TrayIconBuilder::new()
+            .with_tooltip(TITLE)
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_icon(tray_icon::Icon::from_rgba(resized.into_raw(), 32, 32)?)
+            .build()?;
+        Ok(Self {
+            icon,
+            start,
+            stop,
+            events,
+        })
+    }
+}
+
+fn reveal(native: isize) {
+    let hwnd = native as _;
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+    }
+}
+
+struct Draft {
+    bot_id: String,
+    bot_secret: String,
+    instructions: String,
+    codex_exe: String,
+    codex_home: String,
+    model_provider: String,
+    model: String,
+    effort: String,
+    autostart: bool,
+}
+
+impl Draft {
+    fn from_settings(settings: &Settings) -> Self {
+        Self {
+            bot_id: settings.bot_id.clone(),
+            bot_secret: String::new(),
+            instructions: instructions::editor_text(settings),
+            codex_exe: settings.codex_exe.to_string_lossy().into_owned(),
+            codex_home: settings.codex_home.to_string_lossy().into_owned(),
+            model_provider: settings.model_provider.clone(),
+            model: settings.codex_model.clone(),
+            effort: settings.reasoning_effort.clone(),
+            autostart: settings.autostart,
+        }
+    }
+
+    fn connection(&self, settings: &mut Settings) {
+        settings.codex_exe = PathBuf::from(self.codex_exe.trim());
+        settings.codex_home = PathBuf::from(self.codex_home.trim());
+        settings.model_provider = self.model_provider.trim().to_owned();
+        settings.codex_model = self.model.trim().to_owned();
+        settings.reasoning_effort = self.effort.trim().to_owned();
+    }
+
+    fn apply(&self, previous: &Settings) -> Result<Settings> {
+        let mut settings = previous.clone();
+        let id = self.bot_id.trim();
+        let secret = self.bot_secret.trim();
+        if !secret.is_empty() {
+            settings.bot_secret = Some(Secret::encrypt(secret)?);
+        } else if settings.bot_id != id {
+            settings.bot_secret = None;
+        }
+        settings.bot_id = id.to_owned();
+        settings.instructions = self.instructions.trim().to_owned();
+        ensure!(
+            settings.instructions.chars().count() <= 12_000,
+            "助手指令超过 12000 字"
+        );
+        settings.sources = instructions::sources(&settings.instructions, &settings.sources)?;
+        settings.autostart = self.autostart;
+        self.connection(&mut settings);
+        Ok(settings)
+    }
+}
+
+struct Notice {
+    text: String,
+    error: bool,
+}
+
 struct App {
     directory: PathBuf,
-    settings: RefCell<Settings>,
-    selection: Cell<Option<usize>>,
-    control: RefCell<Option<Control>>,
-    events: RefCell<Option<mpsc::Receiver<Event>>>,
-    exiting: Cell<bool>,
-    window: nwg::Window,
-    start: nwg::Button,
-    stop: nwg::Button,
-    save: nwg::Button,
-    status: nwg::TextInput,
-    pairing: nwg::TextInput,
-    bot_id: nwg::TextInput,
-    secret: nwg::TextInput,
-    codex_exe: nwg::TextInput,
-    codex_home: nwg::TextInput,
-    model: nwg::TextInput,
-    choose_exe: nwg::Button,
-    projects: nwg::ComboBox<String>,
-    new_project: nwg::Button,
-    remove_project: nwg::Button,
-    default_project: nwg::CheckBox,
-    project_name: nwg::TextInput,
-    project_folder: nwg::TextInput,
-    choose_folder: nwg::Button,
-    provider: nwg::ComboBox<String>,
-    origin: nwg::TextInput,
-    repository: nwg::TextInput,
-    token: nwg::TextInput,
-    allow_create: nwg::CheckBox,
-    folder_dialog: nwg::FileDialog,
-    exe_dialog: nwg::FileDialog,
-    timer: nwg::AnimationTimer,
-    tray: nwg::TrayNotification,
-    icon: nwg::Icon,
-    tray_menu: nwg::Menu,
-    tray_open: nwg::MenuItem,
-    tray_start: nwg::MenuItem,
-    tray_stop: nwg::MenuItem,
-    tray_exit: nwg::MenuItem,
-    _labels: Vec<nwg::Label>,
+    settings: Settings,
+    draft: Draft,
+    page: Page,
+    phase: Phase,
+    detail: String,
+    dirty: bool,
+    pairing: Option<String>,
+    bound: bool,
+    notice: Option<Notice>,
+    control: Option<Control>,
+    events: Option<mpsc::Receiver<Event>>,
+    models: Vec<Model>,
+    model_events: Option<mpsc::Receiver<Result<Vec<Model>>>>,
+    update_check: UpdateCheck,
+    pending_start: bool,
+    last_probe: Option<Instant>,
+    manage_startup: bool,
+    exiting: bool,
+    hidden: bool,
+    _hidden_wake: Option<HiddenWindowWake>,
+    tray: Option<Tray>,
 }
 
 impl App {
-    fn build(directory: PathBuf, visible: bool) -> Result<Self> {
-        let settings = config::read_json(&directory.join("config.json"))?;
-        let mut app = Self {
+    fn new(directory: PathBuf, settings: Settings, ctx: &egui::Context) -> Self {
+        appearance::install(ctx);
+        let draft = Draft::from_settings(&settings);
+        Self {
             directory,
-            settings: RefCell::new(settings),
-            ..Default::default()
-        };
-        let mut flags = nwg::WindowFlags::WINDOW | nwg::WindowFlags::MINIMIZE_BOX;
-        if visible {
-            flags |= nwg::WindowFlags::VISIBLE;
-        }
-        nwg::Icon::builder()
-            .source_system(Some(nwg::OemIcon::Information))
-            .build(&mut app.icon)?;
-        nwg::Window::builder()
-            .title("企微代码助手")
-            .size((704, 620))
-            .center(true)
-            .icon(Some(&app.icon))
-            .flags(flags)
-            .build(&mut app.window)?;
-        let window = &app.window;
-        button(window, "启动服务", 20, 18, 106, &mut app.start)?;
-        button(window, "停止服务", 134, 18, 106, &mut app.stop)?;
-        button(window, "保存设置", 574, 18, 108, &mut app.save)?;
-        label(window, "服务状态", 20, 58, 92, &mut app._labels)?;
-        edit(window, 112, 54, 570, false, &mut app.status)?;
-        app.status.set_readonly(true);
-        label(window, "企微绑定", 20, 93, 92, &mut app._labels)?;
-        edit(window, 112, 89, 570, false, &mut app.pairing)?;
-        app.pairing.set_readonly(true);
-
-        label(window, "企微与 Codex", 20, 134, 190, &mut app._labels)?;
-        label(window, "Bot ID", 32, 164, 80, &mut app._labels)?;
-        edit(window, 112, 160, 235, false, &mut app.bot_id)?;
-        label(window, "Bot Secret", 368, 164, 98, &mut app._labels)?;
-        edit(window, 460, 160, 222, true, &mut app.secret)?;
-        label(window, "Codex 程序", 32, 201, 80, &mut app._labels)?;
-        edit(window, 112, 197, 477, false, &mut app.codex_exe)?;
-        button(window, "浏览…", 595, 196, 87, &mut app.choose_exe)?;
-        label(window, "配置目录", 32, 238, 80, &mut app._labels)?;
-        edit(window, 112, 234, 235, false, &mut app.codex_home)?;
-        label(window, "模型通道", 368, 238, 98, &mut app._labels)?;
-        edit(window, 460, 234, 222, false, &mut app.model)?;
-        label(
-            window,
-            "Codex 选项留空时，使用自动检测和本机默认配置。",
-            112,
-            265,
-            570,
-            &mut app._labels,
-        )?;
-
-        label(window, "本地项目", 20, 309, 90, &mut app._labels)?;
-        nwg::ComboBox::builder()
-            .parent(window)
-            .position((112, 303))
-            .size((235, 180))
-            .build(&mut app.projects)?;
-        button(window, "添加项目", 367, 303, 104, &mut app.new_project)?;
-        button(window, "移除项目", 480, 303, 104, &mut app.remove_project)?;
-        label(window, "项目名称", 32, 346, 80, &mut app._labels)?;
-        edit(window, 112, 342, 235, false, &mut app.project_name)?;
-        nwg::CheckBox::builder()
-            .parent(window)
-            .position((368, 341))
-            .size((200, 28))
-            .text("设为默认项目")
-            .build(&mut app.default_project)?;
-        label(window, "项目路径", 32, 383, 80, &mut app._labels)?;
-        edit(window, 112, 379, 477, false, &mut app.project_folder)?;
-        button(window, "浏览…", 595, 378, 87, &mut app.choose_folder)?;
-        label(window, "Issue 平台", 32, 419, 80, &mut app._labels)?;
-        nwg::ComboBox::builder()
-            .parent(window)
-            .position((112, 413))
-            .size((235, 132))
-            .collection(vec!["关闭".into(), "GitHub".into(), "GitLab".into()])
-            .build(&mut app.provider)?;
-        nwg::CheckBox::builder()
-            .parent(window)
-            .position((368, 412))
-            .size((226, 28))
-            .text("允许在企微创建 Issue")
-            .build(&mut app.allow_create)?;
-        label(window, "仓库全名", 32, 455, 80, &mut app._labels)?;
-        edit(window, 112, 451, 235, false, &mut app.repository)?;
-        label(window, "GitLab 地址", 368, 455, 98, &mut app._labels)?;
-        edit(window, 460, 451, 222, false, &mut app.origin)?;
-        label(window, "访问令牌", 32, 492, 80, &mut app._labels)?;
-        edit(window, 112, 488, 570, true, &mut app.token)?;
-        label(
-            window,
-            "仓库全名示例：owner/repo。已保存的 Secret 和令牌留空即保留。",
-            112,
-            523,
-            570,
-            &mut app._labels,
-        )?;
-        label(
-            window,
-            "设置存储于本机。服务运行时保存的设置会在下次启动时生效。",
-            20,
-            577,
-            660,
-            &mut app._labels,
-        )?;
-
-        nwg::FileDialog::builder()
-            .title("选择本地项目目录")
-            .action(nwg::FileDialogAction::OpenDirectory)
-            .build(&mut app.folder_dialog)?;
-        nwg::FileDialog::builder()
-            .title("选择 codex.exe")
-            .action(nwg::FileDialogAction::Open)
-            .filters("程序(*.exe)")
-            .build(&mut app.exe_dialog)?;
-        nwg::AnimationTimer::builder()
-            .parent(window)
-            .interval(Duration::from_millis(250))
-            .active(true)
-            .build(&mut app.timer)?;
-        nwg::TrayNotification::builder()
-            .parent(window)
-            .icon(Some(&app.icon))
-            .tip(Some("企微代码助手：已停止"))
-            .build(&mut app.tray)?;
-        nwg::Menu::builder()
-            .popup(true)
-            .parent(window)
-            .build(&mut app.tray_menu)?;
-        nwg::MenuItem::builder()
-            .text("打开设置")
-            .parent(&app.tray_menu)
-            .build(&mut app.tray_open)?;
-        nwg::MenuItem::builder()
-            .text("启动服务")
-            .parent(&app.tray_menu)
-            .build(&mut app.tray_start)?;
-        nwg::MenuItem::builder()
-            .text("停止服务")
-            .parent(&app.tray_menu)
-            .build(&mut app.tray_stop)?;
-        nwg::MenuItem::builder()
-            .text("退出")
-            .parent(&app.tray_menu)
-            .build(&mut app.tray_exit)?;
-
-        {
-            let settings = app.settings.borrow();
-            app.bot_id.set_text(&settings.bot_id);
-            app.codex_exe
-                .set_text(&settings.codex_exe.to_string_lossy());
-            app.codex_home
-                .set_text(&settings.codex_home.to_string_lossy());
-            app.model.set_text(&settings.model_provider);
-        }
-        let first = (!app.settings.borrow().projects.is_empty()).then_some(0);
-        app.project_list(first);
-        app.status("已停止");
-        app.running(false);
-        Ok(app)
-    }
-
-    fn event(&self, event: nwg::Event, data: nwg::EventData, target: nwg::ControlHandle) {
-        use nwg::Event as E;
-        let result = match event {
-            E::OnWindowClose if target == self.window.handle => {
-                if let nwg::EventData::OnWindowClose(data) = data {
-                    data.close(false);
-                }
-                self.window.set_visible(false);
-                Ok(())
-            }
-            E::OnContextMenu if target == self.tray.handle => {
-                let (x, y) = nwg::GlobalCursor::position();
-                self.tray_menu.popup(x, y);
-                Ok(())
-            }
-            E::OnMousePress(nwg::MousePressEvent::MousePressLeftUp)
-                if target == self.tray.handle =>
-            {
-                self.open();
-                Ok(())
-            }
-            E::OnMenuItemSelected | E::OnButtonClick if target == self.tray_open.handle => {
-                self.open();
-                Ok(())
-            }
-            E::OnMenuItemSelected | E::OnButtonClick
-                if target == self.tray_start.handle || target == self.start.handle =>
-            {
-                self.start()
-            }
-            E::OnMenuItemSelected | E::OnButtonClick
-                if target == self.tray_stop.handle || target == self.stop.handle =>
-            {
-                self.stop(false);
-                Ok(())
-            }
-            E::OnMenuItemSelected if target == self.tray_exit.handle => {
-                self.stop(true);
-                Ok(())
-            }
-            E::OnButtonClick if target == self.save.handle => self.save(true),
-            E::OnButtonClick if target == self.new_project.handle => self.new_project(),
-            E::OnButtonClick if target == self.remove_project.handle => self.remove_project(),
-            E::OnButtonClick if target == self.choose_folder.handle => {
-                choose(&self.folder_dialog, &self.window, &self.project_folder)
-            }
-            E::OnButtonClick if target == self.choose_exe.handle => {
-                choose(&self.exe_dialog, &self.window, &self.codex_exe)
-            }
-            E::OnComboxBoxSelection if target == self.projects.handle => self.switch_project(),
-            E::OnComboxBoxSelection if target == self.provider.handle => {
-                self.provider_fields();
-                Ok(())
-            }
-            E::OnTimerTick if target == self.timer.handle => {
-                self.poll();
-                Ok(())
-            }
-            _ => Ok(()),
-        };
-        if let Err(error) = result {
-            nwg::modal_error_message(&self.window, "企微代码助手", &format!("{error:#}"));
+            settings,
+            draft,
+            page: Page::Overview,
+            phase: Phase::Stopped,
+            detail: String::new(),
+            dirty: false,
+            pairing: None,
+            bound: false,
+            notice: None,
+            control: None,
+            events: None,
+            models: Vec::new(),
+            model_events: None,
+            update_check: UpdateCheck::Ready,
+            pending_start: false,
+            last_probe: None,
+            manage_startup: false,
+            exiting: false,
+            hidden: false,
+            _hidden_wake: None,
+            tray: None,
         }
     }
 
-    fn open(&self) {
-        self.window.set_visible(true);
-        self.window.set_focus();
+    fn set_page(&mut self, page: Page) {
+        self.page = page;
+        self.notice = None;
     }
 
-    fn project_list(&self, selected: Option<usize>) {
-        self.projects.set_collection(
-            self.settings
-                .borrow()
-                .projects
+    fn notify(&mut self, text: impl Into<String>, error: bool) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            error,
+        });
+    }
+
+    fn configured(&self) -> bool {
+        !self.settings.bot_id.is_empty() && self.settings.bot_secret.is_some()
+    }
+
+    fn selected_model(&self) -> Option<&Model> {
+        if self.draft.model.is_empty() {
+            self.models.iter().find(|model| model.is_default)
+        } else {
+            self.models
                 .iter()
-                .map(|item| item.name.clone())
-                .collect(),
-        );
-        self.projects.set_selection(selected);
-        self.load_project(selected);
-    }
-
-    fn load_project(&self, selected: Option<usize>) {
-        self.selection.set(selected);
-        let settings = self.settings.borrow();
-        let project = selected.and_then(|index| settings.projects.get(index));
-        let blank = Project::default();
-        let item = project.unwrap_or(&blank);
-        self.project_name.set_text(&item.name);
-        self.project_folder.set_text(&item.folder.to_string_lossy());
-        self.origin.set_text(&item.issues.origin);
-        self.repository.set_text(&item.issues.repository);
-        self.token.set_text("");
-        self.provider
-            .set_selection(Some(match item.issues.provider {
-                Provider::Disabled => 0,
-                Provider::GitHub => 1,
-                Provider::GitLab => 2,
-            }));
-        self.allow_create
-            .set_check_state(check(item.issues.allow_create));
-        self.default_project
-            .set_check_state(check(selected == Some(0)));
-        self.remove_project.set_enabled(project.is_some());
-        self.provider_fields();
-    }
-
-    fn current_provider(&self) -> Provider {
-        match self.provider.selection() {
-            Some(1) => Provider::GitHub,
-            Some(2) => Provider::GitLab,
-            _ => Provider::Disabled,
+                .find(|model| model.id == self.draft.model)
         }
     }
 
-    fn provider_fields(&self) {
-        let provider = self.current_provider();
-        self.origin.set_enabled(provider == Provider::GitLab);
-        self.repository.set_enabled(provider != Provider::Disabled);
-        self.token.set_enabled(provider != Provider::Disabled);
-        self.allow_create
-            .set_enabled(provider != Provider::Disabled);
-    }
-
-    fn switch_project(&self) -> Result<()> {
-        let next = self.projects.selection();
-        if next == self.selection.get() {
-            return Ok(());
+    fn select_model(&mut self, id: String) {
+        if id == self.draft.model {
+            return;
         }
-        if self.project_dirty() {
-            self.projects.set_selection(self.selection.get());
-            bail!("请先保存当前项目的修改");
+        self.draft.model = id;
+        if let Some(model) = self.selected_model() {
+            if !model.efforts.contains(&self.draft.effort) {
+                self.draft.effort.clear();
+            }
         }
-        self.load_project(next);
-        Ok(())
+        self.dirty = true;
     }
 
-    fn project_dirty(&self) -> bool {
-        let settings = self.settings.borrow();
-        let blank = Project::default();
-        let project = self
-            .selection
-            .get()
-            .and_then(|index| settings.projects.get(index))
-            .unwrap_or(&blank);
-        project.name != self.project_name.text().trim()
-            || project.folder != Path::new(self.project_folder.text().trim())
-            || project.issues.provider != self.current_provider()
-            || project.issues.origin != self.origin.text().trim()
-            || project.issues.repository != self.repository.text().trim()
-            || project.issues.allow_create
-                != (self.allow_create.check_state() == nwg::CheckBoxState::Checked)
-            || (self.selection.get() != Some(0)
-                && self.default_project.check_state() == nwg::CheckBoxState::Checked)
-            || !self.token.text().is_empty()
-    }
-
-    fn new_project(&self) -> Result<()> {
-        if self.project_dirty() {
-            bail!("请先保存当前项目的修改");
-        }
-        self.projects.set_selection(None);
-        self.load_project(None);
-        self.project_name.set_focus();
-        Ok(())
-    }
-
-    fn remove_project(&self) -> Result<()> {
-        let Some(index) = self.selection.get() else {
-            return Ok(());
-        };
-        let mut settings = self.settings.borrow().clone();
-        settings.projects.remove(index);
-        config::write_json(&self.directory.join("config.json"), &settings)?;
-        let next = (!settings.projects.is_empty())
-            .then_some(index.min(settings.projects.len().saturating_sub(1)));
-        self.settings.replace(settings);
-        self.project_list(next);
-        Ok(())
-    }
-
-    fn save(&self, show_result: bool) -> Result<()> {
-        let mut settings = self.settings.borrow().clone();
-        let bot_id = self.bot_id.text().trim().to_owned();
-        let secret = self.secret.text();
-        if !secret.trim().is_empty() {
-            settings.bot_secret = Some(Secret::encrypt(secret.trim())?);
-        } else if settings.bot_id != bot_id {
-            settings.bot_secret = None;
-        }
-        settings.bot_id = bot_id;
-        settings.codex_exe = PathBuf::from(self.codex_exe.text().trim());
-        settings.codex_home = PathBuf::from(self.codex_home.text().trim());
-        settings.model_provider = self.model.text().trim().to_owned();
-        let mut selected = self.selection.get();
-        if selected.is_some() || self.project_dirty() {
-            let project = self.capture_project(&settings)?;
-            let index = selected.unwrap_or(settings.projects.len());
+    fn save(&mut self) -> Result<()> {
+        let settings = self.draft.apply(&self.settings)?;
+        if let Some(model) = self.selected_model() {
             ensure!(
-                !settings
-                    .projects
-                    .iter()
-                    .enumerate()
-                    .any(|(other, item)| other != index
-                        && item.name.eq_ignore_ascii_case(&project.name)),
-                "项目名称已存在"
+                settings.reasoning_effort.is_empty()
+                    || model.efforts.is_empty()
+                    || model.efforts.contains(&settings.reasoning_effort),
+                "当前模型不支持已选的思考强度，请重选。"
             );
-            if selected.is_some() {
-                settings.projects[index] = project;
-            } else {
-                settings.projects.push(project);
-            }
-            selected = Some(index);
-            if index > 0 && self.default_project.check_state() == nwg::CheckBoxState::Checked {
-                let project = settings.projects.remove(index);
-                settings.projects.insert(0, project);
-                selected = Some(0);
-            }
         }
         config::write_json(&self.directory.join("config.json"), &settings)?;
-        self.settings.replace(settings);
-        self.secret.set_text("");
-        self.project_list(selected);
-        if show_result {
-            nwg::modal_info_message(&self.window, "企微代码助手", "设置已保存到本机。");
+        self.settings = settings;
+        self.dirty = false;
+        self.draft.bot_secret.clear();
+        if !self.settings.autostart && self.pending_start {
+            self.pending_start = false;
+            self.phase = Phase::Stopped;
+            self.sync_tray();
         }
+        if self.manage_startup {
+            startup::configure(self.settings.autostart)
+                .context("本地设置已保存，开机自启更新失败")?;
+        }
+        self.notify(
+            if self.control.is_some() {
+                "已保存，重启服务后生效。"
+            } else {
+                "已保存到本机。"
+            },
+            false,
+        );
         Ok(())
     }
 
-    fn capture_project(&self, settings: &Settings) -> Result<Project> {
-        let name = self.project_name.text().trim().to_owned();
-        let folder = PathBuf::from(self.project_folder.text().trim());
-        ensure!(
-            !name.is_empty() && !name.contains(['\r', '\n']) && name.chars().count() <= 80,
-            "请填写不超过 80 字的项目名称"
-        );
-        ensure!(
-            folder.is_absolute() && folder.is_dir(),
-            "请选择存在的本地项目目录"
-        );
-        let provider = self.current_provider();
-        let mut issues = IssueSettings::default();
-        if provider != Provider::Disabled {
-            issues.provider = provider;
-            if provider == Provider::GitLab {
-                issues.origin = self.origin.text().trim().to_owned();
-            }
-            issues.repository = self.repository.text().trim().to_owned();
-            issues.allow_create = self.allow_create.check_state() == nwg::CheckBoxState::Checked;
-            let token = self.token.text();
-            if !token.trim().is_empty() {
-                issues.token = Some(Secret::encrypt(token.trim())?);
-            } else if let Some(previous) = self
-                .selection
-                .get()
-                .and_then(|index| settings.projects.get(index))
-                .map(|item| &item.issues)
-            {
-                if previous.provider == provider
-                    && previous.origin == issues.origin
-                    && previous.repository == issues.repository
-                {
-                    issues.token.clone_from(&previous.token);
-                }
-            }
-            issues.validate()?;
-        }
-        Ok(Project {
-            name,
-            folder,
-            issues,
-        })
-    }
-
-    fn start(&self) -> Result<()> {
-        if self.control.borrow().is_some() {
+    fn start(&mut self) -> Result<()> {
+        if self.control.is_some() {
             return Ok(());
         }
-        self.save(false)?;
-        let (send, receive) = mpsc::channel();
-        let control = bridge::start(self.settings.borrow().clone(), self.directory.clone(), send)?;
-        self.events.replace(Some(receive));
-        self.control.replace(Some(control));
-        self.pairing.set_text("");
-        self.status("正在启动服务");
-        self.running(true);
+        if self.dirty {
+            self.save()?;
+        }
+        self.pending_start = false;
+        self.start_saved()
+    }
+
+    fn start_saved(&mut self) -> Result<()> {
+        let (sender, receiver) = mpsc::channel();
+        let control = bridge::start(self.settings.clone(), self.directory.clone(), sender)?;
+        self.control = Some(control);
+        self.events = Some(receiver);
+        self.phase = Phase::Starting;
+        self.detail.clear();
+        self.pairing = None;
+        self.bound = false;
+        self.sync_tray();
         Ok(())
     }
 
-    fn stop(&self, exit: bool) {
-        if exit {
-            self.exiting.set(true);
-        }
-        if let Some(control) = self.control.borrow_mut().as_mut() {
+    fn stop(&mut self) {
+        self.pending_start = false;
+        if let Some(control) = &mut self.control {
             control.stop();
-            self.stop.set_enabled(false);
-            self.tray_stop.set_enabled(false);
-            self.status("正在停止服务");
-        } else if exit {
-            nwg::stop_thread_dispatch();
+            self.phase = Phase::Stopping;
+        } else {
+            self.phase = Phase::Stopped;
+        }
+        self.sync_tray();
+    }
+
+    fn sync_tray(&self) {
+        if let Some(tray) = &self.tray {
+            tray.start
+                .set_enabled(!self.pending_start && self.control.is_none());
+            tray.stop.set_enabled(
+                self.pending_start || (self.control.is_some() && self.phase != Phase::Stopping),
+            );
+            let _ = tray
+                .icon
+                .set_tooltip(Some(format!("{TITLE} · {}", self.phase.title())));
         }
     }
 
-    fn poll(&self) {
-        loop {
-            let event = self
-                .events
-                .borrow()
-                .as_ref()
-                .and_then(|rx| rx.try_recv().ok());
-            match event {
-                Some(Event::Status(status)) => self.status(&status),
-                Some(Event::Pairing(code)) => {
-                    let display = if code.is_empty() {
-                        "已绑定".to_owned()
-                    } else {
-                        format!("私聊机器人并发送 /绑定 {code}")
-                    };
-                    self.pairing.set_text(&display);
+    fn fetch_models(&mut self, ctx: &egui::Context) -> Result<()> {
+        if self.model_events.is_some() {
+            return Ok(());
+        }
+        let mut settings = self.settings.clone();
+        self.draft.connection(&mut settings);
+        settings.codex_model.clear();
+        settings.reasoning_effort.clear();
+        let directory = self.directory.clone();
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("codex-models".into())
+            .spawn(move || {
+                let result = (|| -> Result<Vec<Model>> {
+                    std::fs::create_dir_all(&directory)?;
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    runtime.block_on(async {
+                        Codex::start(&settings, &directory)
+                            .await?
+                            .available_models()
+                            .await
+                    })
+                })();
+                let _ = sender.send(result);
+                ctx.request_repaint();
+            })?;
+        self.model_events = Some(receiver);
+        self.notice = None;
+        Ok(())
+    }
+
+    fn check_for_updates(&mut self, ctx: &egui::Context) {
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        let worker = std::thread::Builder::new()
+            .name("check-updates".into())
+            .spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .context("无法启动更新检查")
+                    .and_then(|runtime| runtime.block_on(updates::check()));
+                let _ = sender.send(result);
+                ctx.request_repaint();
+            });
+        self.update_check = match worker {
+            Ok(_) => UpdateCheck::Checking(receiver),
+            Err(error) => UpdateCheck::Finished(Err(anyhow!("无法启动更新检查：{error}"))),
+        };
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let UpdateCheck::Checking(receiver) = &self.update_check {
+            match receiver.try_recv() {
+                Ok(result) => self.update_check = UpdateCheck::Finished(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_check =
+                        UpdateCheck::Finished(Err(anyhow!("更新检查已中断，请重试")));
                 }
-                Some(Event::Finished(problem)) => {
-                    self.events.replace(None);
-                    self.control.replace(None);
-                    self.pairing.set_text("");
-                    self.running(false);
-                    self.status(&problem.unwrap_or_else(|| "已停止".to_owned()));
-                    if self.exiting.get() {
-                        nwg::stop_thread_dispatch();
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.pending_start
+            && self
+                .last_probe
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(5))
+        {
+            self.last_probe = Some(Instant::now());
+            if Codex::runtime_ready(&self.settings) {
+                self.pending_start = false;
+                if let Err(error) = self.start_saved() {
+                    self.phase = Phase::Error;
+                    self.detail = format!("{error:#}");
+                }
+            } else {
+                self.phase = Phase::Waiting;
+            }
+            self.sync_tray();
+        }
+        if let Some(result) = self.model_events.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.model_events = None;
+            match result {
+                Ok(models) => {
+                    self.models = models;
+                    if self.models.is_empty() {
+                        self.notify("本机 Codex 没有返回模型，可以手动填写。", false);
                     }
                 }
-                None => break,
+                Err(error) => self.notify(format!("读取模型失败：{error:#}"), true),
+            }
+        }
+        while let Some(event) = self.events.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            match event {
+                Event::Status(status) => {
+                    self.phase = match status.as_str() {
+                        "正在启动 Codex" => Phase::Starting,
+                        "正在连接企业微信" => Phase::Connecting,
+                        "企微已连接" => Phase::Connected,
+                        "企微连接中断，正在重连" => Phase::Reconnecting,
+                        _ => self.phase,
+                    };
+                }
+                Event::Pairing(code) => {
+                    self.bound = code.is_empty();
+                    self.pairing = (!code.is_empty()).then(|| format!("/绑定 {code}"));
+                }
+                Event::Finished(error) => {
+                    self.control = None;
+                    self.events = None;
+                    self.bound = false;
+                    self.pairing = None;
+                    self.phase = if error.is_some() {
+                        Phase::Error
+                    } else {
+                        Phase::Stopped
+                    };
+                    self.detail = error.unwrap_or_default();
+                }
+            }
+            self.sync_tray();
+        }
+        while let Some(event) = self
+            .tray
+            .as_ref()
+            .and_then(|tray| tray.events.try_recv().ok())
+        {
+            match event {
+                TrayAction::Open => {
+                    self.hidden = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayAction::Start => {
+                    if let Err(error) = self.start() {
+                        self.phase = Phase::Error;
+                        self.detail = format!("{error:#}");
+                    }
+                }
+                TrayAction::Stop => self.stop(),
+                TrayAction::Exit => {
+                    self.exiting = true;
+                    self.stop();
+                }
             }
         }
     }
+}
 
-    fn status(&self, text: &str) {
-        self.status.set_text(text);
-        let tip: String = format!("企微代码助手：{text}").chars().take(100).collect();
-        self.tray.set_tip(&tip);
-    }
-
-    fn running(&self, running: bool) {
-        self.start.set_enabled(!running);
-        self.stop.set_enabled(running);
-        self.tray_start.set_enabled(!running);
-        self.tray_stop.set_enabled(running);
+impl Phase {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Stopped => "服务已停止",
+            Self::Waiting => "等待本机 Codex",
+            Self::Starting => "正在启动",
+            Self::Connecting => "正在连接企微",
+            Self::Connected => "企微已连接",
+            Self::Reconnecting => "正在重新连接",
+            Self::Stopping => "正在停止",
+            Self::Error => "服务未能启动",
+        }
     }
 }
 
-fn check(value: bool) -> nwg::CheckBoxState {
-    if value {
-        nwg::CheckBoxState::Checked
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.hidden && ctx.cumulative_pass_nr() == 0 {
+            // Eframe reveals the root window after the first frame.
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+        self.poll(ctx);
+        if self.exiting && self.control.is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        if ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.hidden = true;
+        }
+        if !self.hidden {
+            self.draw(ctx);
+        }
+        ctx.request_repaint_after(POLL_INTERVAL);
+    }
+}
+
+fn choose_program() -> Result<Option<PathBuf>> {
+    use native_windows_gui as nwg;
+    let mut dialog = nwg::FileDialog::default();
+    nwg::FileDialog::builder()
+        .title("选择 codex.exe")
+        .action(nwg::FileDialogAction::Open)
+        .filters("程序(*.exe)")
+        .build(&mut dialog)?;
+    if dialog.run::<nwg::ControlHandle>(None) {
+        Ok(Some(PathBuf::from(dialog.get_selected_item()?)))
     } else {
-        nwg::CheckBoxState::Unchecked
+        Ok(None)
     }
-}
-
-fn choose(dialog: &nwg::FileDialog, window: &nwg::Window, field: &nwg::TextInput) -> Result<()> {
-    if dialog.run(Some(window)) {
-        field.set_text(&dialog.get_selected_item()?.to_string_lossy());
-    }
-    Ok(())
-}
-
-fn label(
-    window: &nwg::Window,
-    text: &str,
-    x: i32,
-    y: i32,
-    width: i32,
-    store: &mut Vec<nwg::Label>,
-) -> Result<()> {
-    let mut label = nwg::Label::default();
-    nwg::Label::builder()
-        .parent(window)
-        .text(text)
-        .position((x, y))
-        .size((width, 24))
-        .build(&mut label)?;
-    store.push(label);
-    Ok(())
-}
-
-fn button(
-    window: &nwg::Window,
-    text: &str,
-    x: i32,
-    y: i32,
-    width: i32,
-    out: &mut nwg::Button,
-) -> Result<()> {
-    nwg::Button::builder()
-        .parent(window)
-        .text(text)
-        .position((x, y))
-        .size((width, 29))
-        .build(out)?;
-    Ok(())
-}
-
-fn edit(
-    window: &nwg::Window,
-    x: i32,
-    y: i32,
-    width: i32,
-    password: bool,
-    out: &mut nwg::TextInput,
-) -> Result<()> {
-    nwg::TextInput::builder()
-        .parent(window)
-        .position((x, y))
-        .size((width, 27))
-        .password(password.then_some('●'))
-        .build(out)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -694,29 +714,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hidden_window_saves_issue_settings_and_can_reopen_them() -> Result<()> {
-        nwg::init()?;
-        let directory = tempfile::tempdir()?;
-        let app = App::build(directory.path().to_owned(), false)?;
-        app.bot_id.set_text("bot-fixture");
-        app.secret.set_text("local-test-password");
-        app.project_name.set_text("sample");
-        app.project_folder
-            .set_text(&directory.path().to_string_lossy());
-        app.provider.set_selection(Some(1));
-        app.provider_fields();
-        app.repository.set_text("example/sample");
-        app.token.set_text("local-test-token");
-        app.allow_create
-            .set_check_state(nwg::CheckBoxState::Checked);
-        app.save(false)?;
-        drop(app);
-        let app = App::build(directory.path().to_owned(), false)?;
-        assert_eq!(app.bot_id.text(), "bot-fixture");
-        assert_eq!(app.current_provider(), Provider::GitHub);
-        assert_eq!(app.repository.text(), "example/sample");
-        assert_eq!(app.allow_create.check_state(), nwg::CheckBoxState::Checked);
-        assert!(app.secret.text().is_empty() && app.token.text().is_empty());
+    fn draft_keeps_existing_defaults_and_saves_model_effort() -> Result<()> {
+        let settings = Settings {
+            bot_id: "sample".into(),
+            bot_secret: Some(Secret::encrypt("fixture")?),
+            ..Default::default()
+        };
+        let mut draft = Draft::from_settings(&settings);
+        assert!(draft.autostart);
+        assert!(draft.effort.is_empty());
+        draft.model = "test-model".into();
+        draft.effort = "high".into();
+        draft.instructions = "中文回答\n目录 资料 = D:\\docs".into();
+        let saved = draft.apply(&settings)?;
+        assert_eq!(saved.reasoning_effort, "high");
+        assert!(saved.sources[0].has_folder());
+        assert_eq!(saved.bot_secret.unwrap().decrypt()?, "fixture");
+        draft.bot_id = "different".into();
+        assert!(draft.apply(&settings)?.bot_secret.is_none());
         Ok(())
     }
 }

@@ -1,16 +1,20 @@
 [package]
 name = "wecom-code-assistant"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+eframe = { version = "0.31.1", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
 futures-util = "0.3"
 ignore = "0.4"
-native-windows-gui = { version = "1.0.13", default-features = false, features = ["animation-timer", "combobox", "cursor", "file-dialog", "menu", "tray-notification"] }
+image = { version = "0.25", default-features = false, features = ["ico"] }
+native-windows-gui = { version = "1.0.13", default-features = false, features = ["file-dialog"] }
+raw-window-handle = "0.6"
 reqwest = { version = "0.12", default-features = false, features = ["default-tls", "json"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
@@ -18,8 +22,12 @@ tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
 toml = "0.8"
+tray-icon = { version = "0.20.1", default-features = false }
 uuid = { version = "1", features = ["v4"] }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+embed-resource = "3"
 
 [profile.release]
 lto = "thin"
