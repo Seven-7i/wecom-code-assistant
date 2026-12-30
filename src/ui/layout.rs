@@ -419,7 +419,8 @@ impl App {
         }
         .to_owned();
         let mut selected = None;
-        ComboBox::from_id_salt("codex_model")
+        // egui remembers the popup height, so remeasure when the model count changes.
+        ComboBox::from_id_salt(("codex_model", self.models.len()))
             .width(ui.available_width())
             .height(280.0)
             .selected_text(label)
