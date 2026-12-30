@@ -2,7 +2,11 @@ use eframe::egui::{
     self, Color32 as Color, CornerRadius, FontData, FontFamily, FontId, Frame, Margin, RichText,
     Stroke, StrokeKind, Ui, Vec2,
 };
-use std::{env, fs, path::PathBuf, sync::Arc};
+use std::{
+    env, fs,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 
 pub const CANVAS: Color = Color::from_rgb(247, 249, 252);
 pub const PAPER: Color = Color::WHITE;
@@ -23,18 +27,23 @@ pub const INPUT: Color = Color::from_rgb(248, 250, 253);
 
 const DISPLAY: &str = "ui-heading";
 
+static CJK_REGULAR: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static CJK_BOLD: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+
+fn system_font(cache: &'static OnceLock<Option<Vec<u8>>>, names: &[&str]) -> Option<FontData> {
+    let bytes = cache.get_or_init(|| {
+        let dir = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+            .join("Fonts");
+        names.iter().find_map(|name| fs::read(dir.join(name)).ok())
+    });
+    // With borrowed bytes, egui's parser can reuse the same buffer as the font definition.
+    bytes.as_deref().map(FontData::from_static)
+}
+
 pub fn install(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let fonts_dir =
-        PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
-            .join("Fonts");
-    if let Some(data) = ["msyh.ttc", "Deng.ttf", "simsun.ttc"]
-        .into_iter()
-        .find_map(|name| fs::read(fonts_dir.join(name)).ok())
-    {
-        fonts
-            .font_data
-            .insert("cjk".into(), Arc::new(FontData::from_owned(data)));
+    if let Some(font) = system_font(&CJK_REGULAR, &["msyh.ttc", "Deng.ttf", "simsun.ttc"]) {
+        fonts.font_data.insert("cjk".into(), Arc::new(font));
         fonts
             .families
             .get_mut(&FontFamily::Proportional)
@@ -47,10 +56,8 @@ pub fn install(ctx: &egui::Context) {
             .push("cjk".into());
     }
     let mut display = fonts.families[&FontFamily::Proportional].clone();
-    if let Ok(data) = fs::read(fonts_dir.join("msyhbd.ttc")) {
-        fonts
-            .font_data
-            .insert("cjk-bold".into(), Arc::new(FontData::from_owned(data)));
+    if let Some(font) = system_font(&CJK_BOLD, &["msyhbd.ttc"]) {
+        fonts.font_data.insert("cjk-bold".into(), Arc::new(font));
         display.insert(0, "cjk-bold".into());
     }
     fonts
