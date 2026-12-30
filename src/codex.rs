@@ -1,4 +1,4 @@
-use crate::{assistant, config::Settings, issues::Issues};
+use crate::{assistant, attachments, config::Settings, issues::Issues};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -6,6 +6,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 use sysinfo::{Process, System};
@@ -57,7 +58,7 @@ impl Model {
 }
 
 pub struct Codex {
-    _child: Child,
+    child: Child,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
     next_id: u64,
@@ -134,7 +135,7 @@ impl Codex {
         let input = child.stdin.take().context("找不到 Codex 输入管道")?;
         let output = BufReader::new(child.stdout.take().context("找不到 Codex 输出管道")?).lines();
         let mut codex = Self {
-            _child: child,
+            child,
             input,
             output,
             next_id: 0,
@@ -213,6 +214,13 @@ impl Codex {
         source_settings: &Settings,
         previous: Option<&str>,
     ) -> Result<String> {
+        // The desktop runtime can exit while the bot's WebSocket stays connected.
+        // Recover before using cached threads and before submitting a user turn.
+        if self.child.try_wait()?.is_some() {
+            *self = Self::start(source_settings, directory)
+                .await
+                .context("Codex 已退出，重新启动失败")?;
+        }
         if let Some(id) = previous.filter(|id| self.loaded.contains(*id)) {
             return Ok(id.to_owned());
         }
@@ -284,6 +292,7 @@ impl Codex {
         text: &str,
         settings: &Settings,
         issues: &Issues,
+        archive: Option<&Arc<Vec<u8>>>,
         stop: &mut broadcast::Receiver<()>,
     ) -> Result<String> {
         let mut params = json!({
@@ -301,7 +310,7 @@ impl Codex {
             .and_then(Value::as_str)
             .context("Codex 未返回任务编号")?;
         let result = tokio::select! {
-            result = timeout(Duration::from_secs(900), self.read_turn(thread, turn, settings, issues)) => {
+            result = timeout(Duration::from_secs(900), self.read_turn(thread, turn, settings, issues, archive)) => {
                 result.context("任务超过 15 分钟，已请求中止").and_then(|result| result)
             }
             _ = stop.recv() => Err(anyhow!("任务已请求停止")),
@@ -326,6 +335,7 @@ impl Codex {
         turn: &str,
         settings: &Settings,
         issues: &Issues,
+        archive: Option<&Arc<Vec<u8>>>,
     ) -> Result<String> {
         let mut deltas = String::new();
         let mut last_text = None;
@@ -358,8 +368,12 @@ impl Codex {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let (success, text) =
-                    assistant::tool_result(assistant::call(settings, issues, name, args).await);
+                let result = if name == "zip_read_text" {
+                    attachments::read_requested_member(archive, &args).await
+                } else {
+                    assistant::call(settings, issues, name, args).await
+                };
+                let (success, text) = assistant::tool_result(result);
                 self.send(json!({ "id": id, "result": { "success": success, "contentItems": [{ "type": "inputText", "text": text }] } })).await?;
                 continue;
             }
@@ -486,4 +500,41 @@ fn desktop_app(executable: &Path) -> bool {
             .to_ascii_lowercase()
             .starts_with("openai.codex_")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a signed-in local Codex runtime and model access"]
+    async fn answer_recovers_after_local_app_server_exits() -> Result<()> {
+        let data = crate::config::data_dir()?;
+        let mut settings: Settings = crate::config::read_json(&data.join("config.json"))?;
+        settings.instructions.clear();
+        settings.sources.clear();
+        let directory = tempfile::tempdir()?;
+        let mut codex = Codex::start(&settings, directory.path()).await?;
+        let previous = codex.thread(directory.path(), &settings, None).await?;
+        codex.child.kill().await?;
+        let thread = codex
+            .thread(directory.path(), &settings, Some(&previous))
+            .await?;
+        let (_cancel, mut stop) = broadcast::channel(1);
+        let answer = codex
+            .answer(
+                &thread,
+                "Reply with just WECOM_OK.",
+                &settings,
+                &Issues::new()?,
+                None,
+                &mut stop,
+            )
+            .await?;
+        assert!(
+            answer.contains("WECOM_OK"),
+            "missing test response after restarting Codex"
+        );
+        Ok(())
+    }
 }

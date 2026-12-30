@@ -601,6 +601,7 @@ impl App {
         }
         while let Some(event) = self.events.as_ref().and_then(|rx| rx.try_recv().ok()) {
             match event {
+                Event::ReplyWarning(message) => self.notify(message, true),
                 Event::Status(status) => {
                     self.phase = match status.as_str() {
                         "正在启动 Codex" => Phase::Starting,

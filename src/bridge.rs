@@ -1,4 +1,5 @@
 use crate::{
+    attachments::{self, Attachment, RemoteFile},
     codex::Codex,
     config::{self, Provider, Settings},
     issues::Issues,
@@ -30,6 +31,7 @@ const WECOM_URL: &str = "wss://openws.work.weixin.qq.com";
 
 pub enum Event {
     Status(String),
+    ReplyWarning(String),
     Pairing(String),
     Finished(Option<String>),
 }
@@ -64,20 +66,71 @@ struct Session {
     bot_id: String,
     owner: String,
     threads: BTreeMap<String, String>,
+    #[serde(skip)]
+    attachment: Option<CurrentAttachment>,
 }
 
-#[derive(Clone)]
+#[derive(Serialize)]
+enum CurrentAttachment {
+    Ready(Attachment),
+    Unavailable,
+}
+
+impl Session {
+    fn archive(&self) -> Option<&Arc<Vec<u8>>> {
+        match &self.attachment {
+            Some(CurrentAttachment::Ready(file)) => file.archive(),
+            _ => None,
+        }
+    }
+
+    fn conversation_key(&self, legacy: &str) -> String {
+        // App Server attaches tool definitions at thread creation, not on resume.
+        let current = format!("{legacy}:zip-read");
+        if self.archive().is_none() && self.threads.contains_key(legacy) && !self.threads.contains_key(&current) {
+            legacy.to_owned()
+        } else {
+            current
+        }
+    }
+
+    fn question(&self, text: &str) -> String {
+        match &self.attachment {
+            Some(file) => format!("本次私聊最近一次上传的附件数据：{}\n用户的问题：{}", json!(file), text),
+            None => text.to_owned(),
+        }
+    }
+
+    async fn receive_file(&mut self, file: &RemoteFile, client: &reqwest::Client) -> Result<String> {
+        self.attachment = Some(CurrentAttachment::Unavailable);
+        let file = file.read(client).await?;
+        let receipt = file.receipt();
+        self.attachment = Some(CurrentAttachment::Ready(file));
+        Ok(receipt)
+    }
+}
+
+enum Incoming {
+    Text(String),
+    File(RemoteFile),
+}
+
 struct Job {
     connection: u64,
     req_id: String,
     stream_id: String,
     sender: String,
-    text: String,
+    message: Incoming,
 }
 
 struct Reply {
     connection: u64,
     frame: Value,
+}
+
+struct PendingAck {
+    deadline: tokio::time::Instant,
+    next: Option<Value>,
 }
 
 pub fn start(
@@ -155,6 +208,7 @@ async fn service(settings: Settings, directory: &Path, events: &sync::Sender<Eve
         directory,
         codex,
         issues,
+        files: attachments::client()?,
         outgoing,
         cancel: &cancel,
         active: &active,
@@ -248,8 +302,16 @@ impl Endpoint<'_> {
         let mut heartbeat = interval(Duration::from_secs(25));
         heartbeat.tick().await;
         let mut pending_ping = None;
+        let mut acks = BTreeMap::<String, PendingAck>::new();
         loop {
-            tokio::select! {
+            let next_ack_timeout = async {
+                let Some((id, ack)) = acks.iter().min_by_key(|(_, ack)| ack.deadline) else {
+                    return std::future::pending().await;
+                };
+                tokio::time::sleep_until(ack.deadline).await;
+                id.clone()
+            };
+            let response = tokio::select! {
                 _ = heartbeat.tick() => {
                     if pending_ping.is_some() { break; }
                     let id = format!("ping_{}", uuid::Uuid::new_v4().simple());
@@ -258,10 +320,16 @@ impl Endpoint<'_> {
                     if self.pairing.as_ref().is_some_and(|(_, start)| start.elapsed() > Duration::from_secs(900)) {
                         *self.pairing = Some(pairing_code(self.events));
                     }
+                    continue;
                 }
                 reply = replies.recv() => {
                     let Some(reply) = reply else { bail!("企微任务服务已退出"); };
-                    if reply.connection == connection && !send(socket, reply.frame).await { break; }
+                    if reply.connection != connection { continue; }
+                    Some(reply.frame)
+                }
+                id = next_ack_timeout => {
+                    let _ = self.events.send(Event::ReplyWarning("企微回复回执超时，无法确认送达。".into()));
+                    acks.remove(&id).and_then(|ack| ack.next)
                 }
                 message = socket.next() => {
                     let Some(Ok(message)) = message else { break; };
@@ -278,10 +346,34 @@ impl Endpoint<'_> {
                         return Ok(Disconnect::Conflict);
                     }
                     if value["cmd"].as_str() == Some("aibot_msg_callback") {
-                        if let Some(response) = self.accept(&value, connection)? {
-                            if !send(socket, response).await { break; }
+                        self.accept(&value, connection)?
+                    } else if let (Some(id), Some(code)) = (req_id(&value), value["errcode"].as_i64()) {
+                        let Some(ack) = acks.remove(id) else { continue; };
+                        if code != 0 {
+                            let _ = self.events.send(Event::ReplyWarning(format!("企微拒收回复（错误码 {code}）。")));
                         }
+                        ack.next
+                    } else {
+                        None
                     }
+                }
+            };
+            if let Some(frame) = response {
+                let id = req_id(&frame).context("企微回复缺少请求编号")?.to_owned();
+                if let Some(ack) = acks.get_mut(&id) {
+                    // Stream updates replace the full text. Keep the newest update while awaiting the ACK.
+                    ack.next = Some(frame);
+                } else {
+                    if !send(socket, frame).await {
+                        break;
+                    }
+                    acks.insert(
+                        id,
+                        PendingAck {
+                            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                            next: None,
+                        },
+                    );
                 }
             }
         }
@@ -291,27 +383,32 @@ impl Endpoint<'_> {
 
     fn accept(&mut self, value: &Value, connection: u64) -> Result<Option<Value>> {
         let body = &value["body"];
-        if body["chattype"].as_str() != Some("single") || body["msgtype"].as_str() != Some("text") {
+        if body["chattype"].as_str() != Some("single") {
             return Ok(None);
         }
-        let (Some(req_id), Some(message_id), Some(sender), Some(text)) = (
+        let (Some(req_id), Some(message_id), Some(sender)) = (
             req_id(value),
             body["msgid"].as_str(),
             body.pointer("/from/userid").and_then(Value::as_str),
-            body.pointer("/text/content").and_then(Value::as_str),
         ) else {
             return Ok(None);
         };
-        let text = text.trim();
-        if text.is_empty() || self.identity.recent.iter().any(|id| id == message_id) {
+        if self.identity.recent.iter().any(|id| id == message_id) {
             return Ok(None);
         }
+        let text = body.pointer("/text/content").and_then(Value::as_str).unwrap_or("").trim();
+        let message = match body["msgtype"].as_str() {
+            Some("text") if !text.is_empty() => Incoming::Text(text.to_owned()),
+            Some("file") if self.identity.owner == sender && !sender.is_empty() =>
+                Incoming::File(serde_json::from_value(body["file"].clone()).unwrap_or_default()),
+            _ => return Ok(None),
+        };
         let job = Job {
             connection,
             req_id: req_id.to_owned(),
             stream_id: uuid::Uuid::new_v4().simple().to_string(),
             sender: sender.to_owned(),
-            text: text.to_owned(),
+            message,
         };
         if self.identity.owner.is_empty() {
             let valid = self.pairing.as_ref().is_some_and(|(code, started)| {
@@ -338,7 +435,7 @@ impl Endpoint<'_> {
         }
         // Persist the callback before a write can be attempted; reconnects never retry it.
         config::write_json(self.identity_path, self.identity)?;
-        if text == "/停止" {
+        if matches!(&job.message, Incoming::Text(command) if command == "/停止") {
             let stop = self.active.load(Ordering::Relaxed) && self.cancel.send(()).is_ok();
             return Ok(Some(job.reply(
                 true,
@@ -349,7 +446,7 @@ impl Endpoint<'_> {
                 },
             )));
         }
-        if text.chars().count() > 12_000 {
+        if matches!(&job.message, Incoming::Text(text) if text.chars().count() > 12_000) {
             return Ok(Some(job.reply(true, "消息过长，请拆成几条发送。")));
         }
         let pending = job.reply(false, "已收到，正在处理…");
@@ -395,6 +492,7 @@ struct Worker<'a> {
     directory: &'a Path,
     codex: Codex,
     issues: Issues,
+    files: reqwest::Client,
     outgoing: mpsc::Sender<Reply>,
     cancel: &'a broadcast::Sender<()>,
     active: &'a AtomicBool,
@@ -428,10 +526,26 @@ impl Worker<'_> {
     }
 
     async fn handle(&mut self, job: &Job, session: &mut Session, path: &Path) -> Result<String> {
-        if matches!(job.text.as_str(), "/帮助" | "帮助" | "/help") {
-            return Ok("直接发消息就能问答。查询本机文件或 Issue 时，可以在问题里写明资料名称。\n/资料 查看已配置的资料\n/新会话 开始新对话\n/停止 停止当前问答".to_owned());
+        let text = match &job.message {
+            Incoming::Text(text) => text.as_str(),
+            Incoming::File(file) => {
+                let mut stop = self.cancel.subscribe();
+                self.active.store(true, Ordering::Relaxed);
+                let result = tokio::select! {
+                    result = session.receive_file(file, &self.files) => result,
+                    _ = stop.recv() => {
+                        session.attachment = Some(CurrentAttachment::Unavailable);
+                        Err(anyhow!("附件读取已停止"))
+                    }
+                };
+                self.active.store(false, Ordering::Relaxed);
+                return result;
+            }
+        };
+        if matches!(text, "/帮助" | "帮助" | "/help") {
+            return Ok("直接发消息就能问答。发送 ZIP 后可以查看目录，也可以问“说明.txt 里写了什么”。查询本机文件或 Issue 时，可以在问题里写明资料名称。\n/资料 查看已配置的资料\n/新会话 开始新对话\n/停止 停止当前问答".to_owned());
         }
-        if matches!(job.text.as_str(), "/资料" | "/项目") || job.text.starts_with("/项目 ") {
+        if matches!(text, "/资料" | "/项目") || text.starts_with("/项目 ") {
             let sources = &self.settings.sources;
             if sources.is_empty() {
                 return Ok("还没有配置资料。可以直接聊天，也可以在电脑端添加资料。".to_owned());
@@ -453,18 +567,22 @@ impl Worker<'_> {
                 .join("\n");
             return Ok(format!("可以在一个问题中引用多项资料。\n{names}"));
         }
-        let key = session_key(self.settings);
-        if job.text == "/新会话" {
-            session.threads.remove(&key);
+        let legacy_key = session_key(self.settings);
+        if text == "/新会话" {
+            session.threads.remove(&legacy_key);
+            session.threads.remove(&format!("{legacy_key}:zip-read"));
+            session.attachment = None;
             config::write_json(path, session)?;
             return Ok("已开启新会话。".to_owned());
         }
-        if job.text == "/建单" || job.text.starts_with("/建单 ") {
+        if text == "/建单" || text.starts_with("/建单 ") {
             return Ok("企微助手只读，可以帮你整理 Issue 草稿。".to_owned());
         }
         let mut stop = self.cancel.subscribe();
         self.active.store(true, Ordering::Relaxed);
-        let result = self.answer(job, session, path, &key, &mut stop).await;
+        let question = session.question(text);
+        let key = session.conversation_key(&legacy_key);
+        let result = self.answer(job, &question, session, path, &key, &mut stop).await;
         self.active.store(false, Ordering::Relaxed);
         result
     }
@@ -472,6 +590,7 @@ impl Worker<'_> {
     async fn answer(
         &mut self,
         job: &Job,
+        question: &str,
         session: &mut Session,
         path: &Path,
         key: &str,
@@ -486,11 +605,14 @@ impl Worker<'_> {
             )
             .await?;
         session.threads.insert(key.to_owned(), thread.clone());
+        if let Some(legacy) = key.strip_suffix(":zip-read") {
+            session.threads.remove(legacy);
+        }
         config::write_json(path, session)?;
         let result = {
             let future = self
                 .codex
-                .answer(&thread, &job.text, self.settings, &self.issues, stop);
+                .answer(&thread, question, self.settings, &self.issues, session.archive(), stop);
             tokio::pin!(future);
             let mut progress = interval(Duration::from_secs(15));
             progress.tick().await;
@@ -574,7 +696,124 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio_tungstenite::tungstenite::protocol::Role;
+
+    async fn queued_zip_and_question(directory: &Path) -> Result<mpsc::Receiver<Job>> {
+        // ZIP created by .NET ZipArchive and encrypted with the WeCom transport padding.
+        let encrypted = base64::engine::general_purpose::STANDARD.decode(concat!(
+            "jyDBVflNZjjTmniYtDtGJuMMdu/HXL+vWtabcsYETVPsO6mj+mAdgsqxWPQEGlnAsrK6OyhM4WWGFi19TLYg1cE+",
+            "fttcMvFg2w+Tb3ALBoLXnKIq2cqtyYrRGTRvqNOWzEGa+WIIqvnhl3+DJ3V9Non2AbBpPY+UB7JgaSJoScYGgSeYo",
+            "aW+aB5+VrT84XAl3d6iqoT4YfZf5rdL+HD5bpD98tfKf75g9qc3TrxYFwkBjH3q4/gTk4T2i7xa6qOK3g9YGUMf6hi",
+            "NMseI4ENvlXvgVKD8IIw8wR54bL2FAmLn8k6nRs8qEFtfdqlUpM5yghhW5lheS3ZUailE89HzejlCzBNL2FTzpK1fgS2",
+            "xgmQcAav4Cx9xQtfDm0ok8anF"
+        ))?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/fixture", listener.local_addr()?);
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = BufReader::new(&mut socket);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if request.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" { break; }
+            }
+            let headers = format!("HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename*=UTF-8''%E8%AE%BE%E8%AE%A1.zip\r\nContent-Length: {}\r\n\r\n", encrypted.len());
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(&encrypted).await.unwrap();
+        });
+        let settings = Settings::default();
+        let mut identity = Identity { owner: "owner".into(), ..Default::default() };
+        let (events, _) = sync::channel();
+        let (jobs, incoming) = mpsc::channel(4);
+        let (cancel, _) = broadcast::channel(1);
+        let mut endpoint = Endpoint {
+            settings: &settings, secret: "", identity: &mut identity,
+            identity_path: &directory.join("binding.json"), pairing: &mut None,
+            events: &events, jobs: &jobs, cancel: &cancel, active: &AtomicBool::new(false),
+        };
+        let mut upload = frame("aibot_msg_callback", "upload", json!({
+            "chattype": "single", "msgtype": "file", "msgid": "1", "from": {"userid":"other"},
+            "file": {"url":url, "aeskey":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"}
+        }));
+        assert!(endpoint.accept(&upload, 1)?.is_none());
+        upload["body"]["from"]["userid"] = json!("owner");
+        assert!(endpoint.accept(&upload, 1)?.is_some());
+        assert!(endpoint.accept(&upload, 1)?.is_none());
+        let question = frame("aibot_msg_callback", "question", json!({
+            "chattype":"single", "msgtype":"text", "msgid":"2", "from":{"userid":"owner"},
+            "text":{"content":"这里面是什么？列出文件完整路径。"}
+        }));
+        assert!(endpoint.accept(&question, 1)?.is_some());
+        let followup = frame("aibot_msg_callback", "contents", json!({
+            "chattype":"single", "msgtype":"text", "msgid":"3", "from":{"userid":"owner"},
+            "text":{"content":"说明.txt 里写了什么？"}
+        }));
+        assert!(endpoint.accept(&followup, 1)?.is_some());
+        Ok(incoming)
+    }
+
+    #[tokio::test]
+    async fn zip_upload_supplies_filenames_to_the_next_question() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut jobs = queued_zip_and_question(directory.path()).await?;
+        let Incoming::File(file) = jobs.try_recv()?.message else { panic!("expected file"); };
+        let Incoming::Text(text) = jobs.try_recv()?.message else { panic!("expected question"); };
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let mut session = Session::default();
+        assert!(session.receive_file(&file, &client).await?.contains("设计.zip"));
+        let question = session.question(&text);
+        for expected in ["设计/首页.png", "说明.txt", "这里面是什么"] {
+            assert!(question.contains(expected));
+        }
+        assert!(!question.contains("http://") && !question.contains("AAECAwQF"));
+        assert!(!question.contains("LARCH-7049"));
+        let args = json!({"path":"说明.txt"});
+        let member = attachments::read_requested_member(session.archive(), &args).await?;
+        assert_eq!(member["text"], "本次验收的登记码是 LARCH-7049。");
+        assert!(session.receive_file(&RemoteFile::default(), &client).await.is_err());
+        assert!(!session.question(&text).contains("说明.txt"));
+        assert!(attachments::read_requested_member(session.archive(), &args).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a signed-in local Codex runtime and model access"]
+    async fn local_codex_answers_followup_about_uploaded_zip() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut settings: Settings = config::read_json(&config::data_dir()?.join("config.json"))?;
+        settings.instructions.clear();
+        settings.sources = vec![crate::config::Source {
+            name: "测试资料".into(), folder: directory.path().to_owned(), ..Default::default()
+        }];
+        let jobs = queued_zip_and_question(directory.path()).await?;
+        let (cancel, _) = broadcast::channel(1);
+        let (outgoing, mut replies) = mpsc::channel(32);
+        let worker = Worker {
+            settings: &settings, directory: directory.path(),
+            codex: Codex::start(&settings, directory.path()).await?, issues: Issues::new()?,
+            files: reqwest::Client::builder().no_proxy().build()?, outgoing, cancel: &cancel,
+            active: &AtomicBool::new(false),
+        };
+        timeout(Duration::from_secs(120), worker.run(jobs)).await??;
+        let mut answered = false;
+        let mut opened = false;
+        while let Some(reply) = replies.recv().await {
+            if req_id(&reply.frame) == Some("contents") && reply.frame["body"]["stream"]["finish"] == true {
+                let text = reply.frame["body"]["stream"]["content"].as_str().unwrap();
+                assert!(text.contains("LARCH-7049"), "{text}");
+                opened = true;
+            }
+            if req_id(&reply.frame) == Some("question") && reply.frame["body"]["stream"]["finish"] == true {
+                let text = reply.frame["body"]["stream"]["content"].as_str().unwrap();
+                assert!(text.contains("设计/首页.png") && text.contains("说明.txt"), "{text}");
+                answered = true;
+            }
+        }
+        assert!(answered && opened);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn wecom_auth_pairing_and_duplicate_filter_round_trip() -> Result<()> {
@@ -589,9 +828,9 @@ mod tests {
             ..Default::default()
         };
         let mut pairing = Some(("test-code".to_owned(), Instant::now()));
-        let (events, _) = sync::channel();
+        let (events, status) = sync::channel();
         let (jobs, mut incoming) = mpsc::channel(4);
-        let (_outgoing, mut replies) = mpsc::channel(4);
+        let (outgoing, mut replies) = mpsc::channel(4);
         let (cancel, _) = broadcast::channel(1);
         let active = AtomicBool::new(false);
         let mut endpoint = Endpoint {
@@ -631,22 +870,51 @@ mod tests {
             assert!(send(&mut server, callback("bind", "owner", "/绑定 test-code")).await);
             let response = text_frame(server.next().await.unwrap()?).unwrap();
             assert_eq!(response["body"]["stream"]["finish"], true);
+            assert!(send(&mut server, json!({ "headers": { "req_id": "bind" }, "errcode": 0 })).await);
             assert!(send(&mut server, callback("ignored", "other", "hello")).await);
             assert!(send(&mut server, callback("first", "owner", "hello")).await);
             let response = text_frame(server.next().await.unwrap()?).unwrap();
             assert_eq!(req_id(&response), Some("first"));
+            let job = incoming.recv().await.unwrap();
+            assert!(matches!(&job.message, Incoming::Text(text) if text == "hello"));
+            let final_frame = job.reply(true, "处理失败：Codex 无法启动");
+            outgoing
+                .send(Reply {
+                    connection: 1,
+                    frame: final_frame.clone(),
+                })
+                .await?;
+            assert!(timeout(Duration::from_millis(50), server.next()).await.is_err());
+            assert!(send(&mut server, json!({ "headers": { "req_id": "first" }, "errcode": 0 })).await);
+            assert_eq!(text_frame(server.next().await.unwrap()?).unwrap(), final_frame);
+            assert!(send(&mut server, json!({ "headers": { "req_id": "first" }, "errcode": 1234 })).await);
             assert!(send(&mut server, callback("first", "owner", "hello")).await);
+            // A missing progress ACK must not hold the final answer indefinitely.
+            assert!(send(&mut server, callback("second", "owner", "again")).await);
+            let pending = text_frame(server.next().await.unwrap()?).unwrap();
+            assert_eq!(req_id(&pending), Some("second"));
+            let job = incoming.recv().await.unwrap();
+            let final_frame = job.reply(true, "done");
+            outgoing
+                .send(Reply {
+                    connection: 1,
+                    frame: final_frame.clone(),
+                })
+                .await?;
+            assert_eq!(text_frame(server.next().await.unwrap()?).unwrap(), final_frame);
             server.close(None).await?;
             Ok::<_, anyhow::Error>(())
         };
-        let (state, simulated) = timeout(Duration::from_secs(3), async {
+        let (state, simulated) = timeout(Duration::from_secs(10), async {
             tokio::join!(endpoint.connected(1, &mut client, &mut replies), simulated)
         })
         .await?;
         assert!(state? == Disconnect::Retry);
         simulated?;
-        assert_eq!(incoming.try_recv()?.text, "hello");
         assert!(incoming.try_recv().is_err());
+        assert!(status.try_iter().any(
+            |event| matches!(event, Event::ReplyWarning(msg) if msg.contains("1234"))
+        ));
         assert_eq!(config::read_json::<Identity>(&binding)?.owner, "owner");
         Ok(())
     }
@@ -658,7 +926,7 @@ mod tests {
             req_id: "callback".into(),
             stream_id: "same-stream".into(),
             sender: "test".into(),
-            text: String::new(),
+            message: Incoming::Text(String::new()),
         };
         let reply = job.reply(true, &"界".repeat(8000));
         assert_eq!(req_id(&reply), Some("callback"));
