@@ -4413,6 +4413,7 @@ dependencies = [
  "futures-util",
  "ignore",
  "image",
+ "memmap2",
  "native-windows-gui",
  "percent-encoding",
  "raw-window-handle",

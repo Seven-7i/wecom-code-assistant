@@ -2,11 +2,14 @@ use eframe::egui::{
     self, Color32 as Color, CornerRadius, FontData, FontFamily, FontId, Frame, Margin, RichText,
     Stroke, StrokeKind, Ui, Vec2,
 };
+use memmap2::Mmap;
 use std::{
     env, fs,
-    path::PathBuf,
+    os::windows::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
 
 pub const CANVAS: Color = Color::from_rgb(247, 249, 252);
 pub const PAPER: Color = Color::WHITE;
@@ -27,17 +30,46 @@ pub const INPUT: Color = Color::from_rgb(248, 250, 253);
 
 const DISPLAY: &str = "ui-heading";
 
-static CJK_REGULAR: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-static CJK_BOLD: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static CJK_REGULAR: OnceLock<Option<FontBytes>> = OnceLock::new();
+static CJK_BOLD: OnceLock<Option<FontBytes>> = OnceLock::new();
 
-fn system_font(cache: &'static OnceLock<Option<Vec<u8>>>, names: &[&str]) -> Option<FontData> {
+enum FontBytes {
+    Mapped { view: Mmap, _file: fs::File },
+    Owned(Vec<u8>),
+}
+
+impl FontBytes {
+    fn load(path: &Path) -> Option<Self> {
+        if let Ok(file) = fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(path)
+        {
+            // SAFETY: Keep the read-only, write-denying handle for the lifetime of the view.
+            // Replacing the file by rename leaves this mapping on the original file.
+            if let Ok(view) = unsafe { Mmap::map(&file) } {
+                return Some(Self::Mapped { view, _file: file });
+            }
+        }
+        fs::read(path).ok().map(Self::Owned)
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Mapped { view, .. } => view,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+fn system_font(cache: &'static OnceLock<Option<FontBytes>>, names: &[&str]) -> Option<FontData> {
     let bytes = cache.get_or_init(|| {
         let dir = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
             .join("Fonts");
-        names.iter().find_map(|name| fs::read(dir.join(name)).ok())
+        names.iter().find_map(|name| FontBytes::load(&dir.join(name)))
     });
     // With borrowed bytes, egui's parser can reuse the same buffer as the font definition.
-    bytes.as_deref().map(FontData::from_static)
+    bytes.as_ref().map(|font| FontData::from_static(font.as_slice()))
 }
 
 pub fn install(ctx: &egui::Context) {
@@ -242,4 +274,27 @@ pub fn status(ui: &mut Ui, label: &str, tint: Color, color: Color) {
         .show(ui, |ui| {
             ui.label(RichText::new(label).size(12.5).color(color));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_view_denies_writes_and_falls_back_if_a_writer_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("font.ttc");
+        fs::write(&path, b"font data").unwrap();
+
+        let mapped = FontBytes::load(&path).unwrap();
+        assert!(matches!(mapped, FontBytes::Mapped { .. }));
+        assert_eq!(mapped.as_slice(), b"font data");
+        assert!(fs::File::options().write(true).open(&path).is_err());
+        drop(mapped);
+
+        let _writer = fs::File::options().write(true).open(&path).unwrap();
+        let owned = FontBytes::load(&path).unwrap();
+        assert!(matches!(owned, FontBytes::Owned(_)));
+        assert_eq!(owned.as_slice(), b"font data");
+    }
 }

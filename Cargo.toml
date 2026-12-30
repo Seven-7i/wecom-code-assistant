@@ -14,6 +14,7 @@ encoding_rs = "0.8"
 futures-util = "0.3"
 ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["ico"] }
+memmap2 = "0.9"
 native-windows-gui = { version = "1.0.13", default-features = false, features = ["file-dialog"] }
 percent-encoding = "2.3"
 raw-window-handle = "0.6"
@@ -29,7 +30,7 @@ tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
 toml = "0.8"
 tray-icon = { version = "0.20.1", default-features = false }
 uuid = { version = "1", features = ["v4"] }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 zip = { version = "=9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [build-dependencies]
