@@ -14,7 +14,7 @@ use std::{
 };
 use tray_icon::{
     MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{Menu, MenuEvent, MenuItem},
+    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND},
@@ -31,6 +31,10 @@ mod layout;
 const TITLE: &str = "企微助手";
 const ICON: &[u8] = include_bytes!("../assets/assistant.ico");
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+fn versioned_title() -> String {
+    format!("{TITLE} v{}", updates::CURRENT_VERSION)
+}
 
 struct Instance(HANDLE);
 
@@ -113,7 +117,7 @@ pub fn run() -> Result<()> {
     }
     let icon = image::load_from_memory_with_format(ICON, image::ImageFormat::Ico)?.into_rgba8();
     let window = egui::ViewportBuilder::default()
-        .with_title(format!("{TITLE} v{}", env!("CARGO_PKG_VERSION")))
+        .with_title(versioned_title())
         .with_inner_size([940.0, 640.0])
         .with_min_inner_size([690.0, 490.0])
         .with_visible(!from_logon)
@@ -205,11 +209,14 @@ struct Tray {
 impl Tray {
     fn new(ctx: &egui::Context, native: isize, icon: &image::RgbaImage) -> Result<Self> {
         let menu = Menu::new();
+        let title = versioned_title();
+        let version = MenuItem::new(&title, false, None);
+        let separator = PredefinedMenuItem::separator();
         let open = MenuItem::new("打开企微助手", true, None);
         let start = MenuItem::new("启动服务", true, None);
         let stop = MenuItem::new("停止服务", false, None);
         let exit = MenuItem::new("退出", true, None);
-        menu.append_items(&[&open, &start, &stop, &exit])?;
+        menu.append_items(&[&version, &separator, &open, &start, &stop, &exit])?;
         let (sender, events) = mpsc::channel();
         let click_sender = sender.clone();
         let click_ctx = ctx.clone();
@@ -252,7 +259,7 @@ impl Tray {
         }));
         let resized = image::imageops::resize(icon, 32, 32, image::imageops::FilterType::Lanczos3);
         let icon = TrayIconBuilder::new()
-            .with_tooltip(TITLE)
+            .with_tooltip(&title)
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .with_icon(tray_icon::Icon::from_rgba(resized.into_raw(), 32, 32)?)
@@ -513,7 +520,7 @@ impl App {
             );
             let _ = tray
                 .icon
-                .set_tooltip(Some(format!("{TITLE} · {}", self.phase.title())));
+                .set_tooltip(Some(format!("{} · {}", versioned_title(), self.phase.title())));
         }
     }
 
