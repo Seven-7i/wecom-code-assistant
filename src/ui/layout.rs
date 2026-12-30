@@ -19,17 +19,16 @@ impl App {
             .show(ctx, |ui| {
                 self.toolbar(ui);
             });
-        egui::TopBottomPanel::bottom("footer")
-            .frame(
-                Frame::new()
-                    .fill(PAPER)
-                    .stroke(Stroke::new(1.0_f32, LINE))
-                    .inner_margin(Margin::symmetric(30, 10)),
-            )
-            .show(ctx, |ui| match self.page {
-                Page::Overview => self.update_bar(ui, ctx),
-                _ => self.save_bar(ui),
-            });
+        if self.page != Page::Overview {
+            egui::TopBottomPanel::bottom("footer")
+                .frame(
+                    Frame::new()
+                        .fill(PAPER)
+                        .stroke(Stroke::new(1.0_f32, LINE))
+                        .inner_margin(Margin::symmetric(30, 10)),
+                )
+                .show(ctx, |ui| self.save_bar(ui));
+        }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(CANVAS))
             .show(ctx, |ui| {
@@ -91,8 +90,8 @@ impl App {
         });
     }
 
-    fn update_bar(&mut self, ui: &mut Ui, ctx: &Context) {
-        ui.horizontal_centered(|ui| {
+    fn update_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
             ui.label(look::hint(concat!("v", env!("CARGO_PKG_VERSION"))));
             if let UpdateCheck::Checking { percent, .. } = &self.update_check {
                 ui.add(egui::Spinner::new().size(14.0).color(look::BLUE));
@@ -100,7 +99,7 @@ impl App {
                 ui.label(look::hint(&label));
             } else if !matches!(self.update_check, UpdateCheck::Finished(Ok(updates::Check::Downloaded(_)))) {
                 if look::link(ui, "检查并更新").on_hover_text("发现新版时自动下载并重启助手").clicked() {
-                    self.check_for_updates(ctx);
+                    self.check_for_updates(ui.ctx());
                 }
             }
             match &self.update_check {
@@ -175,6 +174,13 @@ impl App {
                     }
                     ui.monospace(command);
                 });
+        }
+        if matches!(
+            self.update_check,
+            UpdateCheck::Finished(Err(_)) | UpdateCheck::Finished(Ok(updates::Check::Downloaded(_)))
+        ) {
+            ui.add_space(9.0);
+            self.update_bar(ui);
         }
     }
 
@@ -397,6 +403,8 @@ impl App {
                         self.dirty |= ui.checkbox(&mut self.draft.autostart, text).changed();
                     });
                 });
+                ui.separator();
+                self.update_bar(ui);
             });
     }
 
