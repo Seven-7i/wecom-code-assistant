@@ -13,7 +13,9 @@ Rust 编写的 Windows 托盘应用，通过企业微信私聊连接本机 Codex
 
 「连接设置」中的开机自启默认开启。登录 Windows 后，应用会在托盘启动。企微和模型配置完整时，会自动启动服务。本机 Codex 模式会等待本机 Codex 就绪。
 
-「概览」底部显示当前版本。点击「检查更新」可查询 [GitHub Releases](https://github.com/Seven-7i/wecom-code-assistant/releases) 的最新正式版。发现新版时可打开发布页下载。发布新版时，先更新 `Cargo.toml` 的版本号，再用同版本的 `vX.Y.Z` 标签创建 GitHub Release 并附上 EXE。
+在「概览」底部点击「检查并更新」，助手会从 [GitHub Releases](https://github.com/Seven-7i/wecom-code-assistant/releases) 下载最新正式版，核对大小、SHA-256 和文件版本后，在原路径替换 EXE 并重启。若有未保存的设置，保存后继续安装。新版托盘启动失败时会回退旧版，更新前已启动的服务会随助手重新启动。
+
+v0.3.0 及更早版本需手动换成支持一键更新的版本一次。发布新版时，先更新 `Cargo.toml` 的版本号，再用同版本的 `vX.Y.Z` 标签创建正式 Release，上传名为 `wecom-code-assistant.exe` 的 Windows 构建。
 
 ## 连接本机 Codex
 

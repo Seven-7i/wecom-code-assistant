@@ -139,11 +139,18 @@ pub fn run() -> Result<()> {
             if let Err(error) = startup_result {
                 app.notify(format!("开机自启设置未能应用：{error:#}"), true);
             }
-            app.pending_start = from_logon && app.settings.validate_start().is_ok();
+            let resume = std::env::args_os().any(|arg| arg == "--resume-service");
+            app.pending_start = (from_logon || resume) && app.settings.validate_start().is_ok();
             app.hidden = from_logon;
             app._hidden_wake = Some(HiddenWindowWake::new(window.hwnd.get() as HWND)?);
             app.tray = Some(Tray::new(&ctx.egui_ctx, window.hwnd.get(), &icon)?);
             app.sync_tray();
+            if let Ok(reason) = std::env::var("WCA_UPDATE_FAILURE") {
+                if !reason.is_empty() {
+                    app.update_check = UpdateCheck::Finished(Err(anyhow!("更新失败，已恢复旧版：{reason}")));
+                }
+            }
+            updates::signal_ready()?;
             Ok(Box::new(app))
         }),
     )
@@ -179,8 +186,13 @@ enum TrayAction {
 
 enum UpdateCheck {
     Ready,
-    Checking(mpsc::Receiver<Result<updates::Check>>),
+    Checking { receiver: mpsc::Receiver<UpdateEvent>, percent: Option<u8> },
     Finished(Result<updates::Check>),
+}
+
+enum UpdateEvent {
+    Downloading(u8),
+    Done(Result<updates::Check>),
 }
 
 struct Tray {
@@ -549,25 +561,44 @@ impl App {
                     .enable_all()
                     .build()
                     .context("无法启动更新检查")
-                    .and_then(|runtime| runtime.block_on(updates::check()));
-                let _ = sender.send(result);
+                    .and_then(|runtime| runtime.block_on(updates::check_and_download(|percent| {
+                        let _ = sender.send(UpdateEvent::Downloading(percent));
+                        ctx.request_repaint();
+                    })));
+                let _ = sender.send(UpdateEvent::Done(result));
                 ctx.request_repaint();
             });
         self.update_check = match worker {
-            Ok(_) => UpdateCheck::Checking(receiver),
+            Ok(_) => UpdateCheck::Checking { receiver, percent: None },
             Err(error) => UpdateCheck::Finished(Err(anyhow!("无法启动更新检查：{error}"))),
         };
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        if let UpdateCheck::Checking(receiver) = &self.update_check {
+        while let UpdateCheck::Checking { receiver, percent } = &mut self.update_check {
             match receiver.try_recv() {
-                Ok(result) => self.update_check = UpdateCheck::Finished(result),
+                Ok(UpdateEvent::Downloading(value)) => *percent = Some(value),
+                Ok(UpdateEvent::Done(result)) => self.update_check = UpdateCheck::Finished(result),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.update_check =
                         UpdateCheck::Finished(Err(anyhow!("更新检查已中断，请重试")));
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        if !self.dirty && !self.exiting && matches!(self.update_check, UpdateCheck::Finished(Ok(updates::Check::Downloaded(_)))) {
+            if let UpdateCheck::Finished(Ok(updates::Check::Downloaded(package))) =
+                std::mem::replace(&mut self.update_check, UpdateCheck::Ready)
+            {
+                let resume = self.pending_start || (self.control.is_some() && self.phase != Phase::Stopping);
+                match package.install(resume) {
+                    Ok(()) => {
+                        self.exiting = true;
+                        self.stop();
+                        return;
+                    }
+                    Err(err) => self.update_check = UpdateCheck::Finished(Err(err)),
+                }
             }
         }
         if self.pending_start
@@ -641,6 +672,7 @@ impl App {
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
+                TrayAction::Start if self.exiting => {}
                 TrayAction::Start => {
                     if let Err(error) = self.start() {
                         self.phase = Phase::Error;
@@ -679,8 +711,12 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
         self.poll(ctx);
-        if self.exiting && self.control.is_none() {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+        if self.exiting {
+            if self.control.is_none() {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            } else {
+                ctx.request_repaint_after(POLL_INTERVAL);
+            }
             return;
         }
         if ctx.input(|input| input.viewport().close_requested()) {

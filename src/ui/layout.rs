@@ -94,11 +94,14 @@ impl App {
     fn update_bar(&mut self, ui: &mut Ui, ctx: &Context) {
         ui.horizontal_centered(|ui| {
             ui.label(look::hint(concat!("v", env!("CARGO_PKG_VERSION"))));
-            if matches!(self.update_check, UpdateCheck::Checking(_)) {
+            if let UpdateCheck::Checking { percent, .. } = &self.update_check {
                 ui.add(egui::Spinner::new().size(14.0).color(look::BLUE));
-                ui.label(look::hint("正在检查更新"));
-            } else if look::link(ui, "检查更新").clicked() {
-                self.check_for_updates(ctx);
+                let label = percent.map_or_else(|| "正在检查更新".into(), |p| format!("正在下载更新 {p}%"));
+                ui.label(look::hint(&label));
+            } else if !matches!(self.update_check, UpdateCheck::Finished(Ok(updates::Check::Downloaded(_)))) {
+                if look::link(ui, "检查并更新").on_hover_text("发现新版时自动下载并重启助手").clicked() {
+                    self.check_for_updates(ctx);
+                }
             }
             match &self.update_check {
                 UpdateCheck::Finished(Ok(updates::Check::Current)) => {
@@ -107,10 +110,8 @@ impl App {
                 UpdateCheck::Finished(Ok(updates::Check::NoRelease)) => {
                     ui.label(look::hint("GitHub 未找到正式发布"));
                 }
-                UpdateCheck::Finished(Ok(updates::Check::Available { tag, version })) => {
-                    if look::link(ui, &format!("查看 v{version} 发布页")).clicked() {
-                        ctx.open_url(egui::OpenUrl::new_tab(updates::release_page(tag)));
-                    }
+                UpdateCheck::Finished(Ok(updates::Check::Downloaded(_))) => {
+                    ui.label(look::hint("更新已就绪，保存设置后自动重启"));
                 }
                 UpdateCheck::Finished(Err(error)) => {
                     ui.label(RichText::new(error.to_string()).size(13.0).color(RED));
