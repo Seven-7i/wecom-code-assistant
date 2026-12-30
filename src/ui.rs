@@ -113,7 +113,7 @@ pub fn run() -> Result<()> {
     }
     let icon = image::load_from_memory_with_format(ICON, image::ImageFormat::Ico)?.into_rgba8();
     let window = egui::ViewportBuilder::default()
-        .with_title(TITLE)
+        .with_title(format!("{TITLE} v{}", env!("CARGO_PKG_VERSION")))
         .with_inner_size([940.0, 640.0])
         .with_min_inner_size([690.0, 490.0])
         .with_visible(!from_logon)

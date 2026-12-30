@@ -92,12 +92,13 @@ impl App {
 
     fn update_bar(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(look::hint(concat!("v", env!("CARGO_PKG_VERSION"))));
             if let UpdateCheck::Checking { percent, .. } = &self.update_check {
                 ui.add(egui::Spinner::new().size(14.0).color(look::BLUE));
                 let label = percent.map_or_else(|| "正在检查更新".into(), |p| format!("正在下载更新 {p}%"));
                 ui.label(look::hint(&label));
-            } else if !matches!(self.update_check, UpdateCheck::Finished(Ok(updates::Check::Downloaded(_)))) {
+            } else if self.page == Page::Connection
+                && !matches!(self.update_check, UpdateCheck::Finished(Ok(updates::Check::Downloaded(_))))
+            {
                 if look::link(ui, "检查并更新").on_hover_text("发现新版时自动下载并重启助手").clicked() {
                     self.check_for_updates(ui.ctx());
                 }
