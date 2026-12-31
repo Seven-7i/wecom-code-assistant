@@ -1,13 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assistant;
+mod approvals;
 mod attachments;
 mod bridge;
+mod chat;
 mod codex;
 mod config;
 mod instructions;
-mod issues;
-mod projects;
 mod startup;
 mod ui;
 mod updates;

@@ -20,7 +20,6 @@ pub const LINE: Color = Color::from_rgb(224, 230, 239);
 pub const BLUE: Color = Color::from_rgb(43, 77, 191);
 pub const BLUE_DOWN: Color = Color::from_rgb(33, 59, 154);
 pub const BLUE_WASH: Color = Color::from_rgb(235, 240, 255);
-pub const NEUTRAL_WASH: Color = Color::from_rgb(238, 242, 247);
 pub const GREEN: Color = Color::from_rgb(13, 114, 78);
 pub const RED: Color = Color::from_rgb(153, 48, 48);
 pub const HERO: Color = Color::from_rgb(24, 40, 76);
@@ -264,16 +263,6 @@ pub fn field(
             .margin(Margin::symmetric(12, 10)),
     )
     .changed()
-}
-
-pub fn status(ui: &mut Ui, label: &str, tint: Color, color: Color) {
-    Frame::new()
-        .fill(tint)
-        .corner_radius(6)
-        .inner_margin(Margin::symmetric(9, 5))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).size(12.5).color(color));
-        });
 }
 
 #[cfg(test)]

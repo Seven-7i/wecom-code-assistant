@@ -20,13 +20,17 @@ impl Issues {
     }
 
     fn request(&self, settings: &IssueSettings, number: Option<u64>) -> Result<RequestBuilder> {
+        self.api_request(settings, number, reqwest::Method::GET)
+    }
+
+    fn api_request(&self, settings: &IssueSettings, number: Option<u64>, method: reqwest::Method) -> Result<RequestBuilder> {
         settings.validate()?;
         ensure!(
             settings.provider != Provider::Disabled,
             "当前项目未启用 Issue"
         );
         let url = issue_url(settings, number)?;
-        let mut request = self.client.get(url);
+        let mut request = self.client.request(method, url);
         if settings.provider == Provider::GitHub {
             request = request.header("Accept", "application/vnd.github+json");
         }
@@ -39,6 +43,26 @@ impl Issues {
             };
         }
         Ok(request)
+    }
+
+    pub async fn publish(&self, settings: &IssueSettings, number: Option<u64>, title: &str, body: &str) -> Result<Value> {
+        let body_key = if settings.provider == Provider::GitHub { "body" } else { "description" };
+        let payload = json!({"title":title, (body_key):body});
+        let method = match (number, settings.provider) {
+            (None, _) => reqwest::Method::POST,
+            (Some(_), Provider::GitHub) => reqwest::Method::PATCH,
+            _ => reqwest::Method::PUT,
+        };
+        if let Some(id) = number {
+            self.query(settings, json!({"number":id})).await?;
+        }
+        let builder = self.api_request(settings, number, method.clone())?;
+        let response = if settings.token.is_some() {
+            read_response(builder.json(&payload).send().await?).await?
+        } else {
+            authenticated_api(settings, &issue_url(settings, number)?, &method, Some(&payload)).await?
+        };
+        Ok(summary(&response, false))
     }
 
     pub async fn query(&self, settings: &IssueSettings, args: Value) -> Result<Value> {
@@ -71,7 +95,7 @@ impl Issues {
             .map_err(|_| anyhow!("无法连接 Issue 服务，请检查网络和仓库设置"))?;
         let response =
             if settings.token.is_none() && matches!(response.status().as_u16(), 401 | 403 | 404) {
-                authenticated_read(settings, &url).await?
+                authenticated_api(settings, &url, &reqwest::Method::GET, None).await?
             } else {
                 read_response(response).await?
             };
@@ -129,7 +153,7 @@ fn issue_url(settings: &IssueSettings, number: Option<u64>) -> Result<Url> {
     Ok(url)
 }
 
-async fn authenticated_read(settings: &IssueSettings, url: &Url) -> Result<Value> {
+async fn authenticated_api(settings: &IssueSettings, url: &Url, method: &reqwest::Method, payload: Option<&Value>) -> Result<Value> {
     let (exe, hostname, path) = match settings.provider {
         Provider::GitHub => (
             "gh.exe",
@@ -158,18 +182,30 @@ async fn authenticated_read(settings: &IssueSettings, url: &Url) -> Result<Value
         .map_or(path.clone(), |query| format!("{path}?{query}"));
     let mut command = tokio::process::Command::new(exe);
     command
-        .args(["api", "--hostname", &hostname, "--method", "GET", &route])
+        .args(["api", "--hostname", &hostname, "--method", method.as_str(), &route])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .creation_flags(0x0800_0000);
-    let result = tokio::time::timeout(Duration::from_secs(20), command.output())
+    if payload.is_some() {
+        command.args(["--input", "-"]).stdin(std::process::Stdio::piped());
+    }
+    command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let result = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut child = command.spawn()?;
+        if let Some(data) = payload {
+            use tokio::io::AsyncWriteExt;
+            let mut pipe = child.stdin.take().context("找不到 Issue 请求输入管道")?;
+            pipe.write_all(&serde_json::to_vec(data)?).await?;
+        }
+        Ok::<_, anyhow::Error>(child.wait_with_output().await?)
+    })
         .await?
-        .with_context(|| format!("请在本机登录 {exe} 后再查询私有仓库"))?;
+        .with_context(|| format!("无法调用本机 {exe} 访问 Issue"))?;
     ensure!(
         result.status.success(),
-        "Issue 查询失败，请核对仓库名称和本机 {exe} 的登录权限"
+        "Issue 请求失败，请核对仓库名称和本机 {exe} 的登录权限"
     );
     ensure!(result.stdout.len() <= 2_000_000, "Issue 服务响应过大");
     serde_json::from_slice(&result.stdout).context("Issue 服务返回格式无效")

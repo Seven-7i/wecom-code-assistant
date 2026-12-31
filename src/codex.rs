@@ -1,9 +1,9 @@
-use crate::{assistant, attachments, config::Settings, issues::Issues};
+use crate::{assistant, attachments, chat, config::Settings};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, VecDeque},
-    env, fs,
+    env,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -66,6 +66,12 @@ pub struct Codex {
     loaded: BTreeSet<String>,
 }
 
+pub struct NativeTurn<'a> {
+    pub cwd: &'a Path,
+    pub review: chat::Review<'a>,
+    pub next_directory: Option<PathBuf>,
+}
+
 impl Codex {
     pub fn runtime_ready(settings: &Settings) -> bool {
         runtime_path(&settings.codex_exe).is_ok()
@@ -82,39 +88,7 @@ impl Codex {
             .stderr(Stdio::null())
             .creation_flags(NO_WINDOW)
             .kill_on_drop(true);
-        for (name, _) in env::vars_os() {
-            let key = name.to_string_lossy().to_ascii_uppercase();
-            if key.starts_with("CODEX_")
-                || key.starts_with("WECOM_")
-                || matches!(
-                    key.as_str(),
-                    "GH_TOKEN" | "GITHUB_TOKEN" | "GLAB_TOKEN" | "GITLAB_TOKEN"
-                )
-            {
-                command.env_remove(name);
-            }
-        }
         command.env("CODEX_HOME", &home);
-        for value in [
-            "cli_auth_credentials_store=\"file\"",
-            "sandbox_mode=\"read-only\"",
-            "approval_policy=\"never\"",
-            "notify=[]",
-            "features.shell_tool=false",
-            "features.apps=false",
-            "features.remote_plugin=false",
-            "features.multi_agent=false",
-            "features.hooks=false",
-            "features.skill_mcp_dependency_install=false",
-            "features.memories=false",
-            "features.view_image=false",
-            "web_search=\"disabled\"",
-        ] {
-            command.args(["-c", value]);
-        }
-        for value in disabled_integrations(&home, directory)? {
-            command.arg("-c").arg(value);
-        }
         if !settings.model_provider.is_empty() {
             command
                 .arg("-c")
@@ -144,7 +118,7 @@ impl Codex {
         };
         codex.request("initialize", json!({
             "clientInfo": { "name": "wecom_code_assistant", "version": env!("CARGO_PKG_VERSION") },
-            "capabilities": { "experimentalApi": true },
+            "capabilities": { "experimentalApi": true, "requiredHumanApproval": true },
         })).await.context("Codex App Server 初始化失败")?;
         codex
             .send(json!({ "method": "initialized", "params": {} }))
@@ -226,8 +200,6 @@ impl Codex {
         }
         let mut settings = json!({
             "cwd": directory,
-            "approvalPolicy": "never",
-            "sandbox": "read-only",
             "developerInstructions": assistant::instructions(source_settings),
         });
         if !source_settings.codex_model.trim().is_empty() {
@@ -291,16 +263,17 @@ impl Codex {
         thread: &str,
         text: &str,
         settings: &Settings,
-        issues: &Issues,
         archive: Option<&Arc<Vec<u8>>>,
         stop: &mut broadcast::Receiver<()>,
+        native: Option<&mut NativeTurn<'_>>,
     ) -> Result<String> {
         let mut params = json!({
             "threadId": thread,
             "input": [{ "type": "text", "text": text }],
-            "sandboxPolicy": { "type": "readOnly", "networkAccess": false },
-            "approvalPolicy": "never",
         });
+        if let Some(turn) = native.as_ref() {
+            params["cwd"] = json!(turn.cwd);
+        }
         if !settings.reasoning_effort.trim().is_empty() {
             params["effort"] = json!(settings.reasoning_effort.trim());
         }
@@ -310,7 +283,7 @@ impl Codex {
             .and_then(Value::as_str)
             .context("Codex 未返回任务编号")?;
         let result = tokio::select! {
-            result = timeout(Duration::from_secs(900), self.read_turn(thread, turn, settings, issues, archive)) => {
+            result = timeout(Duration::from_secs(900), self.read_turn(thread, turn, settings, archive, native)) => {
                 result.context("任务超过 15 分钟，已请求中止").and_then(|result| result)
             }
             _ = stop.recv() => Err(anyhow!("任务已请求停止")),
@@ -334,11 +307,13 @@ impl Codex {
         thread: &str,
         turn: &str,
         settings: &Settings,
-        issues: &Issues,
         archive: Option<&Arc<Vec<u8>>>,
+        mut native: Option<&mut NativeTurn<'_>>,
     ) -> Result<String> {
         let mut deltas = String::new();
         let mut last_text = None;
+        let mut question = None;
+        let mut patches = std::collections::BTreeMap::<String, Value>::new();
         loop {
             let message = match self.deferred.pop_front() {
                 Some(message) => message,
@@ -349,13 +324,35 @@ impl Codex {
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let params = &message["params"];
-            let same_turn = params["threadId"].as_str() == Some(thread)
+            let same_turn = params["threadId"].as_str().or_else(|| params["conversationId"].as_str()) == Some(thread)
                 && params
                     .get("turnId")
                     .or_else(|| params.pointer("/turn/id"))
                     .and_then(Value::as_str)
                     .is_none_or(|id| id == turn);
             if let Some(id) = message.get("id").filter(|_| !method.is_empty()) {
+                if same_turn && let Some(chat) = native.as_ref()
+                    && let Some(prompt) = crate::approvals::NativeApproval::from_request(method, params, &patches)
+                {
+                    let result = chat.review.approvals.decide(chat.review.scope, prompt, chat.review.progress).await;
+                    self.send(json!({"id":id,"result":result})).await?;
+                    continue;
+                }
+                if same_turn && native.is_some() && method == "item/tool/requestUserInput" {
+                    let questions = params["questions"].as_array().into_iter().flatten()
+                        .filter(|q| q["isSecret"] != true)
+                        .filter_map(|q| {
+                            let mut text = q["question"].as_str()?.to_string();
+                            for label in q["options"].as_array().into_iter().flatten()
+                                .filter_map(|o| o["label"].as_str()) {
+                                text.push_str(&format!("\n· {label}"));
+                            }
+                            Some(text)
+                        }).collect::<Vec<_>>();
+                    if !questions.is_empty() { question = Some(questions.join("\n\n")); }
+                    self.send(json!({"id":id,"result":{"answers":{}}})).await?;
+                    continue;
+                }
                 if method != "item/tool/call" || !same_turn {
                     self.send(
                         json!({ "id": id, "error": { "code": -32601, "message": "该操作不可用" } }),
@@ -368,19 +365,49 @@ impl Codex {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let result = if name == "zip_read_text" {
+                let result = if question.is_some() {
+                    Err(anyhow!("等待用户下一条企微回复，请结束这一轮"))
+                } else if name == "select_workspace" && let Some(chat) = native.as_mut() {
+                    chat::workspace(settings, args["project"].as_str().unwrap_or("")).map(|dir| {
+                        if chat.cwd.canonicalize().ok().as_ref() == Some(&dir) {
+                            json!("当前已在这个项目，可以继续操作。")
+                        } else {
+                            chat.next_directory = Some(dir);
+                            json!("已选定项目。立即结束本轮，让宿主在新目录继续这次请求。")
+                        }
+                    })
+                } else if name == "zip_read_text" {
                     attachments::read_requested_member(archive, &args).await
                 } else {
-                    assistant::call(settings, issues, name, args).await
+                    Err(anyhow!("当前会话没有注册这个企微工具"))
                 };
                 let (success, text) = assistant::tool_result(result);
                 self.send(json!({ "id": id, "result": { "success": success, "contentItems": [{ "type": "inputText", "text": text }] } })).await?;
+                if name == "select_workspace" && native.as_ref().is_some_and(|n| n.next_directory.is_some()) {
+                    let interrupted = self.request("turn/interrupt", json!({"threadId":thread, "turnId":turn})).await;
+                    if !self.deferred.iter().any(|message| {
+                        message["method"] == "turn/completed" && message["params"]["threadId"] == thread
+                            && message["params"]["turn"]["id"] == turn
+                    }) {
+                        interrupted?;
+                    }
+                }
                 continue;
             }
             if !same_turn {
                 continue;
             }
             match method {
+                "item/started" if params["item"]["type"] == "fileChange" => {
+                    if let Some(id) = params["item"]["id"].as_str() {
+                        patches.insert(id.to_owned(), params["item"]["changes"].clone());
+                    }
+                }
+                "item/fileChange/patchUpdated" => {
+                    if let Some(id) = params["itemId"].as_str() {
+                        patches.insert(id.to_owned(), params["changes"].clone());
+                    }
+                }
                 "item/agentMessage/delta" => {
                     if deltas.len() < 60_000 {
                         deltas.push_str(params["delta"].as_str().unwrap_or_default());
@@ -396,10 +423,18 @@ impl Codex {
                         .map(str::to_owned);
                 }
                 "turn/completed" => {
+                    if native.as_ref().is_some_and(|n| n.next_directory.is_some())
+                        && matches!(params.pointer("/turn/status").and_then(Value::as_str), Some("interrupted" | "completed")) {
+                        return Ok(String::new());
+                    }
+                    if params.pointer("/turn/status").and_then(Value::as_str) == Some("interrupted") {
+                        return Ok("本次任务已停止。".into());
+                    }
                     ensure!(
                         params.pointer("/turn/status").and_then(Value::as_str) == Some("completed"),
                         "Codex 未能完成任务，请重试"
                     );
+                    if let Some(question) = question { return Ok(question); }
                     let answer = last_text.filter(|text| !text.is_empty()).unwrap_or(deltas);
                     return Ok(if answer.is_empty() {
                         "任务已完成，未返回文本。".to_owned()
@@ -411,39 +446,6 @@ impl Codex {
             }
         }
     }
-}
-
-fn disabled_integrations(home: &Path, directory: &Path) -> Result<BTreeSet<String>> {
-    let mut files = BTreeSet::from([home.join("config.toml")]);
-    files.extend(
-        directory
-            .ancestors()
-            .map(|dir| dir.join(".codex").join("config.toml")),
-    );
-    let mut overrides = BTreeSet::new();
-    for path in files {
-        if !path.is_file() {
-            continue;
-        }
-        let config = fs::read_to_string(path)?
-            .parse::<toml::Table>()
-            .context("无法解析 Codex 配置")?;
-        for section in ["mcp_servers", "plugins"] {
-            if let Some(entries) = config.get(section).and_then(toml::Value::as_table) {
-                for name in entries.keys() {
-                    ensure!(
-                        !name.is_empty()
-                            && name
-                                .bytes()
-                                .all(|byte| byte.is_ascii_alphanumeric() || b"_@-".contains(&byte)),
-                        "本机 Codex 有无法通过命令行关闭的集成名称，请先调整该集成后重试"
-                    );
-                    overrides.insert(format!("{section}.{name}.enabled=false"));
-                }
-            }
-        }
-    }
-    Ok(overrides)
 }
 
 fn runtime_path(configured: &Path) -> Result<PathBuf> {
@@ -526,9 +528,9 @@ mod tests {
                 &thread,
                 "Reply with just WECOM_OK.",
                 &settings,
-                &Issues::new()?,
                 None,
                 &mut stop,
+                None,
             )
             .await?;
         assert!(

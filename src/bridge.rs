@@ -1,8 +1,9 @@
 use crate::{
     attachments::{self, Attachment, RemoteFile},
-    codex::Codex,
+    chat,
+    approvals::{Approvals, ChatRequest},
+    codex::{Codex, NativeTurn},
     config::{self, Provider, Settings},
-    issues::Issues,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -22,7 +23,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{broadcast, mpsc, oneshot},
+    sync::{broadcast, mpsc, oneshot, watch},
     time::{interval, sleep, timeout},
 };
 use tokio_tungstenite::{WebSocketStream, connect_async, tungstenite::Message};
@@ -36,14 +37,17 @@ pub enum Event {
     Finished(Option<String>),
 }
 
-pub struct Control(Option<oneshot::Sender<()>>);
+pub struct Control {
+    stop: Option<oneshot::Sender<()>>,
+}
 
 impl Control {
     pub fn stop(&mut self) {
-        if let Some(stop) = self.0.take() {
+        if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
     }
+
 }
 
 impl Drop for Control {
@@ -66,6 +70,7 @@ struct Session {
     bot_id: String,
     owner: String,
     threads: BTreeMap<String, String>,
+    codex_workspace: Option<PathBuf>,
     #[serde(skip)]
     attachment: Option<CurrentAttachment>,
 }
@@ -161,14 +166,14 @@ pub fn start(
                 run().err().map(|error| format!("{error:#}")),
             ));
         })?;
-    Ok(Control(Some(stop)))
+    Ok(Control { stop: Some(stop) })
 }
 
 async fn service(settings: Settings, directory: &Path, events: &sync::Sender<Event>) -> Result<()> {
     std::fs::create_dir_all(directory)?;
     let _ = events.send(Event::Status("正在启动 Codex".into()));
-    let codex = Codex::start(&settings, directory).await?;
-    let issues = Issues::new()?;
+    let workspace = chat_directory(directory)?;
+    let codex = Codex::start(&settings, &workspace).await?;
     let secret = settings
         .bot_secret
         .as_ref()
@@ -192,7 +197,9 @@ async fn service(settings: Settings, directory: &Path, events: &sync::Sender<Eve
     let (outgoing, mut replies) = mpsc::channel(16);
     let (cancel, _) = broadcast::channel(1);
     let active = Arc::new(AtomicBool::new(false));
+    let approvals = Approvals::default();
     let mut endpoint = Endpoint {
+        approvals: &approvals,
         settings: &settings,
         secret: &secret,
         identity: &mut identity,
@@ -204,10 +211,10 @@ async fn service(settings: Settings, directory: &Path, events: &sync::Sender<Eve
         active: &active,
     };
     let worker = Worker {
-        settings: &settings,
+        approvals: &approvals,
+        settings: settings.clone(),
         directory,
-        codex,
-        issues,
+        codex: Some(codex),
         files: attachments::client()?,
         outgoing,
         cancel: &cancel,
@@ -226,6 +233,7 @@ fn pairing_code(events: &sync::Sender<Event>) -> (String, Instant) {
 }
 
 struct Endpoint<'a> {
+    approvals: &'a Approvals,
     settings: &'a Settings,
     secret: &'a str,
     identity: &'a mut Identity,
@@ -377,6 +385,7 @@ impl Endpoint<'_> {
                 }
             }
         }
+        self.approvals.cancel();
         let _ = self.cancel.send(());
         Ok(Disconnect::Retry)
     }
@@ -435,7 +444,14 @@ impl Endpoint<'_> {
         }
         // Persist the callback before a write can be attempted; reconnects never retry it.
         config::write_json(self.identity_path, self.identity)?;
+        if matches!(&job.message, Incoming::Text(_)) {
+            let scope = ChatRequest { owner: sender, connection };
+            if let Some(answer) = self.approvals.answer(scope, text) {
+                return Ok(Some(job.reply(true, &answer)));
+            }
+        }
         if matches!(&job.message, Incoming::Text(command) if command == "/停止") {
+            self.approvals.cancel();
             let stop = self.active.load(Ordering::Relaxed) && self.cancel.send(()).is_ok();
             return Ok(Some(job.reply(
                 true,
@@ -488,10 +504,10 @@ impl Job {
 }
 
 struct Worker<'a> {
-    settings: &'a Settings,
+    approvals: &'a Approvals,
+    settings: Settings,
     directory: &'a Path,
-    codex: Codex,
-    issues: Issues,
+    codex: Option<Codex>,
     files: reqwest::Client,
     outgoing: mpsc::Sender<Reply>,
     cancel: &'a broadcast::Sender<()>,
@@ -510,9 +526,7 @@ impl Worker<'_> {
                     ..Default::default()
                 };
             }
-            let result = self
-                .handle(&job, &mut session, &path)
-                .await
+            let result = self.handle(&job, &mut session, &path).await
                 .unwrap_or_else(|error| format!("处理失败：{error:#}"));
             let _ = self
                 .outgoing
@@ -543,9 +557,9 @@ impl Worker<'_> {
             }
         };
         if matches!(text, "/帮助" | "帮助" | "/help") {
-            return Ok("直接发消息就能问答。发送 ZIP 后可以查看目录，也可以问“说明.txt 里写了什么”。查询本机文件或 Issue 时，可以在问题里写明资料名称。\n/资料 查看已配置的资料\n/新会话 开始新对话\n/停止 停止当前问答".to_owned());
+            return Ok("直接和本机 Codex 聊天即可。需要操作项目时可以说桌面端配置的项目名，目标不明确时会询问你。本机 Codex 需要审批时，我会在这里转发请求。按提示回复即可。\n/项目 查看已配置的项目\n/新会话 开始新对话\n/停止 停止当前任务".to_owned());
         }
-        if matches!(text, "/资料" | "/项目") || text.starts_with("/项目 ") {
+        if matches!(text, "/资料" | "/项目") {
             let sources = &self.settings.sources;
             if sources.is_empty() {
                 return Ok("还没有配置资料。可以直接聊天，也可以在电脑端添加资料。".to_owned());
@@ -567,16 +581,14 @@ impl Worker<'_> {
                 .join("\n");
             return Ok(format!("可以在一个问题中引用多项资料。\n{names}"));
         }
-        let legacy_key = session_key(self.settings);
+        let legacy_key = format!("{}:native-policy", session_key(&self.settings));
         if text == "/新会话" {
+            session.codex_workspace = None;
             session.threads.remove(&legacy_key);
             session.threads.remove(&format!("{legacy_key}:zip-read"));
             session.attachment = None;
             config::write_json(path, session)?;
             return Ok("已开启新会话。".to_owned());
-        }
-        if text == "/建单" || text.starts_with("/建单 ") {
-            return Ok("企微助手只读，可以帮你整理 Issue 草稿。".to_owned());
         }
         let mut stop = self.cancel.subscribe();
         self.active.store(true, Ordering::Relaxed);
@@ -596,11 +608,16 @@ impl Worker<'_> {
         key: &str,
         stop: &mut broadcast::Receiver<()>,
     ) -> Result<String> {
-        let thread = self
-            .codex
+        let general = chat_directory(self.directory)?;
+        let mut cwd = session.codex_workspace.clone().filter(|dir| chat::is_project(&self.settings, dir)).unwrap_or(general);
+        if self.codex.is_none() {
+            self.codex = Some(Codex::start(&self.settings, &cwd).await?);
+        }
+        let codex = self.codex.as_mut().unwrap();
+        let mut thread = codex
             .thread(
-                self.directory,
-                self.settings,
+                &cwd,
+                &self.settings,
                 session.threads.get(key).map(String::as_str),
             )
             .await?;
@@ -609,21 +626,43 @@ impl Worker<'_> {
             session.threads.remove(legacy);
         }
         config::write_json(path, session)?;
-        let result = {
-            let future = self
-                .codex
-                .answer(&thread, question, self.settings, &self.issues, session.archive(), stop);
-            tokio::pin!(future);
-            let mut progress = interval(Duration::from_secs(15));
-            progress.tick().await;
-            loop {
-                tokio::select! {
-                    result = &mut future => break result,
-                    _ = progress.tick() => {
-                        let _ = self.outgoing.try_send(Reply { connection: job.connection, frame: job.reply(false, "模型仍在处理…") });
+        let mut input = question.to_owned();
+        let mut changes = 0;
+        let result = loop {
+            let (progress_text, mut updates) = watch::channel("模型仍在处理…".to_owned());
+            let mut native = NativeTurn {
+                cwd: &cwd, next_directory: None,
+                review: chat::Review {
+                    approvals: self.approvals, progress: &progress_text,
+                    scope: ChatRequest { owner: &job.sender, connection: job.connection },
+                },
+            };
+            let answer = {
+                let future = codex.answer(&thread, &input, &self.settings, session.archive(), stop, Some(&mut native));
+                tokio::pin!(future);
+                let mut progress = interval(Duration::from_secs(15));
+                progress.tick().await;
+                loop {
+                    tokio::select! {
+                        result = &mut future => break result,
+                        _ = progress.tick() => {}
+                        _ = updates.changed() => {}
                     }
+                    let frame = job.reply(false, &updates.borrow_and_update());
+                    let _ = self.outgoing.try_send(Reply { connection: job.connection, frame });
                 }
-            }
+            };
+            let Some(dir) = native.next_directory.filter(|_| answer.is_ok()) else { break answer; };
+            changes += 1;
+            if changes > 3 { break Err(anyhow!("项目切换次数过多，请明确要使用的目录")); }
+            cwd = dir;
+            // Resolve project-local configuration in the selected directory while retaining conversation history.
+            *codex = Codex::start(&self.settings, &cwd).await?;
+            thread = codex.thread(&cwd, &self.settings, Some(&thread)).await?;
+            session.threads.insert(key.to_owned(), thread.clone());
+            session.codex_workspace = Some(cwd.clone());
+            config::write_json(path, session)?;
+            input = format!("工作目录已切换为 {}。请结合之前的对话继续用户原任务。\n{}", cwd.display(), question);
         };
         if result.is_err() {
             session.threads.remove(key);
@@ -631,6 +670,12 @@ impl Worker<'_> {
         }
         result
     }
+}
+
+fn chat_directory(directory: &Path) -> Result<PathBuf> {
+    let workspace = directory.join("chat-workspace");
+    std::fs::create_dir_all(&workspace)?;
+    Ok(workspace)
 }
 
 fn session_key(settings: &Settings) -> String {
@@ -729,6 +774,7 @@ mod tests {
         let (jobs, incoming) = mpsc::channel(4);
         let (cancel, _) = broadcast::channel(1);
         let mut endpoint = Endpoint {
+            approvals: &Approvals::default(),
             settings: &settings, secret: "", identity: &mut identity,
             identity_path: &directory.join("binding.json"), pairing: &mut None,
             events: &events, jobs: &jobs, cancel: &cancel, active: &AtomicBool::new(false),
@@ -791,8 +837,9 @@ mod tests {
         let (cancel, _) = broadcast::channel(1);
         let (outgoing, mut replies) = mpsc::channel(32);
         let worker = Worker {
-            settings: &settings, directory: directory.path(),
-            codex: Codex::start(&settings, directory.path()).await?, issues: Issues::new()?,
+            approvals: &Approvals::default(),
+            settings: settings.clone(), directory: directory.path(),
+            codex: Some(Codex::start(&settings, directory.path()).await?),
             files: reqwest::Client::builder().no_proxy().build()?, outgoing, cancel: &cancel,
             active: &AtomicBool::new(false),
         };
@@ -834,6 +881,7 @@ mod tests {
         let (cancel, _) = broadcast::channel(1);
         let active = AtomicBool::new(false);
         let mut endpoint = Endpoint {
+            approvals: &Approvals::default(),
             settings: &settings,
             secret: "test-secret",
             identity: &mut identity,
@@ -919,6 +967,57 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn owner_can_approve_in_chat_while_the_job_queue_is_full() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let binding = directory.path().join("binding.json");
+        let settings = Settings::default();
+        let mut identity = Identity { owner: "owner".into(), ..Default::default() };
+        let approvals = Approvals::default();
+        let (events, _) = sync::channel();
+        let (jobs, mut queued) = mpsc::channel(1);
+        let (cancel, _) = broadcast::channel(1);
+        let mut endpoint = Endpoint {
+            approvals: &approvals, settings: &settings,
+            secret: "", identity: &mut identity, identity_path: &binding, pairing: &mut None,
+            events: &events, jobs: &jobs, cancel: &cancel, active: &AtomicBool::default(),
+        };
+        let callback = |id, chat, sender, content: &str| frame("aibot_msg_callback", id, json!({
+            "chattype":chat, "msgid":id, "msgtype":"text", "from":{"userid":sender}, "text":{"content":content}
+        }));
+        endpoint.accept(&callback("queued", "single", "owner", "hello"), 7)?;
+        let (progress, mut status) = watch::channel(String::new());
+        let scope = ChatRequest { owner: "owner", connection: 7 };
+        let preview = format!("{}末页", "文字".repeat(700));
+        let check = async {
+            status.changed().await?;
+            let prompt = status.borrow().clone();
+            let command = prompt.lines().find(|line| line.starts_with("/同意 ")).unwrap();
+            let id = command.split_whitespace().nth(1).unwrap();
+            assert!(endpoint.accept(&callback("group", "group", "owner", command), 7)?.is_none());
+            assert!(endpoint.accept(&callback("outsider", "single", "other", command), 7)?.is_none());
+            let old = endpoint.accept(&callback("old", "single", "owner", command), 6)?.unwrap();
+            assert!(old["body"]["stream"]["content"].as_str().unwrap().contains("没有匹配"));
+            let page = endpoint.accept(&callback("page", "single", "owner", &format!("/查看 {id} 2")), 7)?.unwrap();
+            assert!(page["body"]["stream"]["content"].as_str().unwrap().contains("末页"));
+            let grant = callback("grant", "single", "owner", command);
+            let accepted = endpoint.accept(&grant, 7)?.unwrap();
+            assert_eq!(accepted["body"]["stream"]["content"], "已将选择交给 Codex。");
+            assert!(endpoint.accept(&grant, 7)?.is_none());
+            let replay = endpoint.accept(&callback("again", "single", "owner", command), 7)?.unwrap();
+            assert!(replay["body"]["stream"]["content"].as_str().unwrap().contains("没有匹配"));
+            Ok::<_, anyhow::Error>(())
+        };
+        let prompt = crate::approvals::NativeApproval::from_request("item/commandExecution/requestApproval",
+            &json!({"command":preview}), &BTreeMap::new()).unwrap();
+        let (result, checked) = tokio::join!(approvals.decide(scope, prompt, &progress), check);
+        checked?;
+        assert_eq!(result["decision"], "accept");
+        assert_eq!(queued.try_recv()?.req_id, "queued");
+        assert!(queued.try_recv().is_err());
+        Ok(())
+    }
+
     #[test]
     fn reply_keeps_callback_id_and_truncates_at_utf8_boundary() {
         let job = Job {
@@ -934,4 +1033,5 @@ mod tests {
         assert_eq!(reply["body"]["stream"]["finish"], true);
         assert!(reply["body"]["stream"]["content"].as_str().unwrap().len() < 16_200);
     }
+
 }

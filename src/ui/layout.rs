@@ -1,5 +1,5 @@
 use super::appearance::{
-    self as look, BODY, CANVAS, GREEN, HERO, HERO_LINE, HERO_TEXT, LINE, NEUTRAL_WASH, PAPER, RED,
+    self as look, CANVAS, GREEN, HERO, HERO_LINE, HERO_TEXT, LINE, PAPER, RED,
 };
 use super::{App, Page, Phase, UpdateCheck, choose_program, updates};
 use eframe::egui::{
@@ -66,9 +66,6 @@ impl App {
                     self.set_page(page);
                 }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                look::status(ui, "只读", NEUTRAL_WASH, BODY);
-            });
         });
     }
 
@@ -154,7 +151,7 @@ impl App {
                 let sources = if self.settings.sources.is_empty() {
                     "可选，尚未添加资料".to_owned()
                 } else {
-                    format!("已声明 {} 项只读资料", self.settings.sources.len())
+                    format!("已声明 {} 项资料", self.settings.sources.len())
                 };
                 if setup_row(ui, "助手指令", &sources, "编辑指令") {
                     self.set_page(Page::Instructions);
